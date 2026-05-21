@@ -3,14 +3,37 @@ package submissions
 import (
 	"strings"
 	"testing"
+
+	"github.com/agentcode/backend/pkg/quota"
 )
 
 // Tests for domain validation rules in the submissions package.
 // These don't require a DB — they test the constants and error values directly.
 
-func TestFreeDailySubmissionLimit(t *testing.T) {
-	if freeDailySubmissionLimit != 5 {
-		t.Errorf("freeDailySubmissionLimit = %d, want 5 (matches CLAUDE.md spec)", freeDailySubmissionLimit)
+// TestSubmissionTierLimits replaces the older TestFreeDailySubmissionLimit.
+// The old constant `freeDailySubmissionLimit` was retired when we moved to
+// tier-aware quota (free + pro + team + enterprise) in pkg/quota. This test
+// pins the public-facing limits documented in /pricing and the Terms so
+// they can't silently drift.
+func TestSubmissionTierLimits(t *testing.T) {
+	cases := []struct {
+		tier     string
+		daily    int
+		monthly  int
+	}{
+		{"free", 5, 50},
+		{"pro", 30, 300},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tier, func(t *testing.T) {
+			got := quota.CountsFor(tc.tier)
+			if got.SubmissionsPerDay != tc.daily {
+				t.Errorf("%s SubmissionsPerDay = %d, want %d", tc.tier, got.SubmissionsPerDay, tc.daily)
+			}
+			if got.SubmissionsPerMonth != tc.monthly {
+				t.Errorf("%s SubmissionsPerMonth = %d, want %d", tc.tier, got.SubmissionsPerMonth, tc.monthly)
+			}
+		})
 	}
 }
 
