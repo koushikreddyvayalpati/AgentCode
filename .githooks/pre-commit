@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# .githooks/pre-commit — runs the same checks as CI, locally, before each commit.
+#
+# Hooked in via `scripts/install-hooks.sh` which sets:
+#   git config core.hooksPath .githooks
+#
+# Skip pattern: only runs go checks when backend/ changed, and only runs
+# frontend checks when frontend/ changed. A README-only commit takes <1s.
+#
+# Bypass (rare, e.g. work-in-progress branch):
+#   git commit --no-verify -m "..."
+
+set -e
+
+# Resolve repo root regardless of where the hook is invoked from.
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# Detect what actually changed in this commit. Lets us skip an expensive
+# frontend typecheck when only Go files moved, and vice-versa.
+CHANGED="$(git diff --cached --name-only --diff-filter=ACMR)"
+backend_changed=false
+frontend_changed=false
+echo "$CHANGED" | grep -q '^backend/'  && backend_changed=true || true
+echo "$CHANGED" | grep -q '^frontend/' && frontend_changed=true || true
+
+# ── Secret scan — always runs, regardless of file paths ──────────────────
+# Catches the most common accidental commits before they reach GitHub.
+# Patterns are intentionally tight to avoid false positives in docs/tests.
+if echo "$CHANGED" | grep -qE '^|/'; then
+    if git diff --cached -U0 | grep -E '^\+.*(sk-ant-[A-Za-z0-9_\-]{20,}|sk_live_[A-Za-z0-9]{20,}|sk_test_[A-Za-z0-9]{20,}|whsec_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' > /dev/null; then
+        echo "✗ pre-commit: a secret-shaped string was added to a staged file."
+        echo "  Review the diff. If a false positive, bypass with --no-verify."
+        exit 1
+    fi
+fi
+
+# Block real .env files. .env.example is fine (and explicitly named to be tracked).
+if echo "$CHANGED" | grep -E '(^|/)\.env($|\.local$|\.development$|\.production$)' > /dev/null; then
+    echo "✗ pre-commit: a real .env file is staged. Unstage it:"
+    echo "    git restore --staged <file>"
+    echo "  If you actually need to commit env defaults, use .env.example."
+    exit 1
+fi
+
+# ── Backend checks ───────────────────────────────────────────────────────
+if [ "$backend_changed" = true ]; then
+    echo "→ backend: go vet"
+    (cd backend && go vet ./...)
+    echo "→ backend: go build"
+    (cd backend && go build ./...)
+    echo "→ backend: go test -short -race"
+    (cd backend && go test -short -race -count=1 -timeout 60s ./...)
+fi
+
+# ── Frontend checks ──────────────────────────────────────────────────────
+if [ "$frontend_changed" = true ]; then
+    if [ ! -d frontend/node_modules ]; then
+        echo "⚠ frontend/node_modules missing — skipping typecheck. Run 'npm ci' to enable."
+    else
+        echo "→ frontend: tsc --noEmit"
+        (cd frontend && npx --no-install tsc --noEmit)
+    fi
+fi
+
+echo "✓ pre-commit passed"

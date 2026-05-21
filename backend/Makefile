@@ -1,4 +1,4 @@
-.PHONY: dev dev-db dev-db-stop test migrate seed build lint worker run-api run-worker setup
+.PHONY: dev dev-db dev-db-stop test migrate seed build lint worker run-api run-worker setup precommit
 
 # ── Full local setup (first time) ─────────────────────────────────────────────
 setup:
@@ -87,3 +87,16 @@ run-api:
 
 run-worker:
 	@set -a; source .env; set +a; go run ./cmd/worker
+
+# ── precommit: same checks as CI, in the same order, fast ────────────────────
+# Runs locally before pushing so CI failures don't waste a minute of
+# round-trip. Targets ≤30s on a warm cache. Hooked into git via
+# scripts/install-hooks.sh which sets core.hooksPath=.githooks.
+precommit:
+	@echo "→ go vet ./..."
+	@go vet ./...
+	@echo "→ go build ./..."
+	@go build ./...
+	@echo "→ go test -short -race ./..."
+	@go test -short -race -count=1 -timeout 60s ./...
+	@echo "✓ precommit checks passed"
