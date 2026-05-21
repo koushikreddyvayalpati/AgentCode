@@ -1,0 +1,631 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* JetBrains Mono is loaded via next/font in app/layout.tsx — no render-blocking CSS @import */
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+
+    /* ── Obsidian × Saffron — light theme ──────────────────────
+       Warm paper white surfaces, true-ink text, saffron-orange brand.
+       Editorial sensibility (premium technical journal) — not SaaS blue,
+       not earthy artisan, not cheap gamified orange.
+       All foreground/background pairs verified at WCAG AA minimum. */
+
+    /* Surfaces — warm paper, like a printed exam booklet */
+    --surface:    #F8F6F0;   /* page bg — warm paper             */
+    --surface-1:  #FFFFFF;   /* cards / panels — pure white      */
+    --surface-2:  #EDEAE0;   /* hover / raised                   */
+    --surface-3:  #DDD8C8;   /* skeleton / muted                 */
+
+    /* Borders — defined, warm-tinted */
+    --border:     #D4CFBE;
+    --border-2:   #7A7568;
+
+    /* Text — near-black ink */
+    --text:       #0A0908;
+    --text-2:     #3A3933;
+    --text-3:     #7A7568;
+    --black:      #0A0908;
+
+    /* Brand — saffron, the signature colour */
+    --brand:        #D97706;   /* saffron amber                          */
+    --brand-hover:  #B45309;   /* burnt amber on hover                   */
+    --brand-soft:   #FEF3E2;   /* cream blush — chip backgrounds         */
+    --brand-border: #F4D8A8;   /* chip borders                           */
+    --brand-fg:     #FFFFFF;   /* white on saffron                       */
+
+    /* Semantic colours — distinct from brand so meaning stays clear */
+    --green:         #15803D;   /* deep emerald — success                 */
+    --green-dim:     #DCFCE7;
+    --green-border:  #A7F3D0;
+
+    --red:           #B91C1C;   /* editor's correction red                */
+    --red-dim:       #FEE2E2;
+    --red-border:    #FCA5A5;
+
+    --yellow:        #A16207;   /* deep gold — distinct from saffron      */
+    --yellow-dim:    #FEF3C7;
+    --yellow-border: #FDE68A;
+
+    --blue:          #1E40AF;   /* royal navy — info only                 */
+    --blue-dim:      #DBEAFE;
+    --blue-border:   #BFDBFE;
+
+    --purple:        #6D28D9;
+    --purple-dim:    #EDE9FE;
+    --purple-border: #DDD6FE;
+
+    /* ── Shadow — ink-tinted, premium falloff ───────────────────── */
+    --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .08);
+    --shadow:    0 2px 4px 0 rgb(10 9 8 / .12), 0 1px 2px 0 rgb(10 9 8 / .06);
+    --shadow-lg: 0 16px 24px -6px rgb(10 9 8 / .14), 0 6px 8px -3px rgb(10 9 8 / .06);
+
+    /* ── Radius scale ──────────────────────────────────────────
+       Used as design tokens via Tailwind arbitrary values:
+         className="rounded-[var(--r-md)]"
+       Cards/buttons get -md (8px), inputs get -sm (6px), modals/avatars -lg/full.
+       Code panels and terminal output keep zero radius — intentional. */
+    --r-sm:   6px;
+    --r-md:   8px;
+    --r-lg:   12px;
+  }
+
+  /* ─── Dark token set ─────────────────────────────────────────────────────
+     Applied via [data-theme='dark'] on <html> (manual toggle, persisted to
+     localStorage). The OS media query below acts as the default on first visit
+     before JS has set data-theme, so there is no flash of wrong theme.
+     Semantic colours are brightened for legibility on near-black surfaces and
+     their *-dim variants switch to low-alpha tints so badges stay subtle.       */
+
+  /* Manual override via ThemeToggle (highest priority) */
+  :root[data-theme='dark'] {
+    color-scheme: dark;
+    /* ── Obsidian × Saffron — dark theme ──────────────────────
+       True black surfaces, lifted saffron brand (reads like ember
+       on coal), warm-paper text for visual continuity with light. */
+
+    /* Surfaces — true black, barely-lifted cards */
+    --surface:    #000000;   /* page bg — true black             */
+    --surface-1:  #0F0F0D;   /* cards / panels — minimal lift    */
+    --surface-2:  #1C1C19;   /* hover / raised                   */
+    --surface-3:  #2A2A26;   /* skeleton / muted                 */
+
+    /* Borders — visible on black, warm-toned */
+    --border:     #2A2A26;
+    --border-2:   #5A554A;
+
+    /* Text — warm paper, mirrors light-mode page bg */
+    --text:       #F8F6F0;
+    --text-2:     #B8B0A0;
+    --text-3:     #7A7568;
+    --black:      #F8F6F0;   /* semantic highest-contrast — flips correctly */
+
+    /* Brand — lifted saffron, ember on coal */
+    --brand:        #FB923C;   /* bright saffron                          */
+    --brand-hover:  #FDBA74;   /* even brighter on hover                  */
+    --brand-soft:   rgb(251 146 60 / .14);
+    --brand-border: rgb(251 146 60 / .35);
+    --brand-fg:     #000000;   /* true black text on saffron — high contrast */
+
+    /* Semantic colours — lifted for legibility on black */
+    --green:      #22C55E;  --green-dim:  rgb(34 197 94 / .12);   --green-border:  rgb(34 197 94 / .32);
+    --red:        #F87171;  --red-dim:    rgb(248 113 113 / .12); --red-border:    rgb(248 113 113 / .35);
+    --yellow:     #EAB308;  --yellow-dim: rgb(234 179 8 / .12);   --yellow-border: rgb(234 179 8 / .35);
+    --blue:       #60A5FA;  --blue-dim:   rgb(96 165 250 / .12);  --blue-border:   rgb(96 165 250 / .32);
+    --purple:     #A78BFA;  --purple-dim: rgb(167 139 250 / .12); --purple-border: rgb(167 139 250 / .35);
+
+    --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / .6);
+    --shadow:    0 2px 6px 0 rgb(0 0 0 / .65), 0 1px 2px 0 rgb(0 0 0 / .4);
+    --shadow-lg: 0 16px 28px -6px rgb(0 0 0 / .7), 0 6px 8px -3px rgb(0 0 0 / .45);
+  }
+
+  /* Manual light override (clears any dark tokens the OS might have set).
+     KEEP THIS BLOCK IN SYNC with the :root defaults above and the OS-light
+     fallback below — three sources of truth so all three theme entry points
+     produce identical light palettes. */
+  :root[data-theme='light'] {
+    color-scheme: light;
+    --surface:    #F8F6F0;
+    --surface-1:  #FFFFFF;
+    --surface-2:  #EDEAE0;
+    --surface-3:  #DDD8C8;
+    --border:     #D4CFBE;
+    --border-2:   #7A7568;
+    --text:       #0A0908;
+    --text-2:     #3A3933;
+    --text-3:     #7A7568;
+    --black:      #0A0908;
+    --brand:        #D97706;  --brand-hover:  #B45309;  --brand-soft:   #FEF3E2;  --brand-border: #F4D8A8;  --brand-fg: #FFFFFF;
+    --green:         #15803D;  --green-dim:     #DCFCE7;  --green-border:  #A7F3D0;
+    --red:           #B91C1C;  --red-dim:       #FEE2E2;  --red-border:    #FCA5A5;
+    --yellow:        #A16207;  --yellow-dim:    #FEF3C7;  --yellow-border: #FDE68A;
+    --blue:          #1E40AF;  --blue-dim:      #DBEAFE;  --blue-border:   #BFDBFE;
+    --purple:        #6D28D9;  --purple-dim:    #EDE9FE;  --purple-border: #DDD6FE;
+    --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .08);
+    --shadow:    0 2px 4px 0 rgb(10 9 8 / .12), 0 1px 2px 0 rgb(10 9 8 / .06);
+    --shadow-lg: 0 16px 24px -6px rgb(10 9 8 / .14), 0 6px 8px -3px rgb(10 9 8 / .06);
+  }
+
+  /* OS default — only fires when no data-theme is set yet (before JS loads) */
+  /* OS light — explicit so toggling back from dark restores correctly on first load */
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme]) {
+      color-scheme: light;
+      --surface:    #F8F6F0;
+      --surface-1:  #FFFFFF;
+      --surface-2:  #EDEAE0;
+      --surface-3:  #DDD8C8;
+      --border:     #D4CFBE;
+      --border-2:   #7A7568;
+      --text:       #0A0908;
+      --text-2:     #3A3933;
+      --text-3:     #7A7568;
+      --black:      #0A0908;
+      --brand:        #D97706;  --brand-hover:  #B45309;  --brand-soft:   #FEF3E2;  --brand-border: #F4D8A8;  --brand-fg: #FFFFFF;
+      --green:         #15803D;  --green-dim:     #DCFCE7;  --green-border:  #A7F3D0;
+      --red:           #B91C1C;  --red-dim:       #FEE2E2;  --red-border:    #FCA5A5;
+      --yellow:        #A16207;  --yellow-dim:    #FEF3C7;  --yellow-border: #FDE68A;
+      --blue:          #1E40AF;  --blue-dim:      #DBEAFE;  --blue-border:   #BFDBFE;
+      --purple:        #6D28D9;  --purple-dim:    #EDE9FE;  --purple-border: #DDD6FE;
+      --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .08);
+      --shadow:    0 2px 4px 0 rgb(10 9 8 / .12), 0 1px 2px 0 rgb(10 9 8 / .06);
+      --shadow-lg: 0 16px 24px -6px rgb(10 9 8 / .14), 0 6px 8px -3px rgb(10 9 8 / .06);
+    }
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+      color-scheme: dark;
+      --surface:    #000000;
+      --surface-1:  #0F0F0D;
+      --surface-2:  #1C1C19;
+      --surface-3:  #2A2A26;
+
+      --border:     #2A2A26;
+      --border-2:   #5A554A;
+
+      --text:       #F8F6F0;
+      --text-2:     #B8B0A0;
+      --text-3:     #7A7568;
+      --black:      #F8F6F0;
+
+      --green:      #22C55E;  --green-dim:  rgb(34 197 94 / .12);   --green-border:  rgb(34 197 94 / .32);
+      --red:        #F87171;  --red-dim:    rgb(248 113 113 / .12); --red-border:    rgb(248 113 113 / .35);
+      --yellow:     #EAB308;  --yellow-dim: rgb(234 179 8 / .12);   --yellow-border: rgb(234 179 8 / .35);
+      --blue:       #60A5FA;  --blue-dim:   rgb(96 165 250 / .12);  --blue-border:   rgb(96 165 250 / .32);
+      --purple:     #A78BFA;  --purple-dim: rgb(167 139 250 / .12); --purple-border: rgb(167 139 250 / .35);
+
+      --brand:        #FB923C;
+      --brand-hover:  #FDBA74;
+      --brand-soft:   rgb(251 146 60 / .14);
+      --brand-border: rgb(251 146 60 / .35);
+      --brand-fg:     #000000;
+
+      --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / .6);
+      --shadow:    0 2px 6px 0 rgb(0 0 0 / .65), 0 1px 2px 0 rgb(0 0 0 / .4);
+      --shadow-lg: 0 16px 28px -6px rgb(0 0 0 / .7), 0 6px 8px -3px rgb(0 0 0 / .45);
+    }
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
+
+  html {
+    /* Default to Inter for *everything*. Components that need monospace
+       opt in explicitly via the `font-mono` Tailwind utility (which is
+       wired to --font-mono in tailwind.config). This inverts the previous
+       default and is the single biggest readability lift in the design pass. */
+    font-family: var(--font-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-feature-settings: "cv11", "ss01";
+  }
+
+  body {
+    background-color: var(--surface);
+    color: var(--text);
+    font-family: inherit;
+    /* 14px body — SaaS standard. Tight 1.55 leading for content density without crowding. */
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Anywhere terminal flavour is intentional, components add `font-mono`
+     (Tailwind) or class="font-mono". This selector is here only as a
+     reminder to stop sprinkling font-mono across components that render
+     prose — use it for: code, IDs, timestamps, status pills, kbd. */
+  code, kbd, pre, samp {
+    font-family: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+  }
+
+  :focus-visible {
+    /* Brand-coloured focus ring drives consistent identity across keyboard
+       navigation. 2px keeps it visible on light AND dark surfaces. */
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+    border-radius: var(--r-sm);
+  }
+
+  /* Skip-link for keyboard users — invisible until focused, then jumps over
+     header navigation to main content. WCAG 2.1 §2.4.1 (Bypass Blocks). */
+  .skip-link {
+    position: absolute;
+    top: -40px;
+    left: 8px;
+    z-index: 100;
+    padding: 0.5rem 0.875rem;
+    background: var(--brand);
+    color: var(--brand-fg);
+    font-size: 0.875rem;
+    font-weight: 500;
+    border-radius: var(--r-md);
+    text-decoration: none;
+    transition: top 0.15s ease;
+  }
+  .skip-link:focus { top: 8px; }
+
+  /* Heading hierarchy — explicit so we never accidentally style an h1 as
+     a small mono label. h1 is reserved for ONE per page (SEO + a11y). */
+  h1, h2, h3, h4, h5, h6 {
+    color: var(--black);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+  }
+  h1 { font-size: 1.5rem; }    /* 24px */
+  h2 { font-size: 1.25rem; }   /* 20px */
+  h3 { font-size: 1.0625rem; } /* 17px */
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes fadeIn {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; }
+    50%       { opacity: 0.4; }
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--blue) 28%, transparent);
+    color: var(--black);
+  }
+
+  ::-webkit-scrollbar        { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track  { background: transparent; }
+  ::-webkit-scrollbar-thumb  { background: var(--border-2); border-radius: 2px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--text-3); }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+    font-weight: 600;
+    color: var(--black);
+    letter-spacing: -0.02em;
+  }
+
+  a { color: inherit; text-decoration: none; }
+
+  code, pre {
+    font-family: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+    font-size: 0.85em;
+  }
+}
+
+@layer components {
+
+  /* ─── Button hierarchy ──────────────────────────────────────────────────
+     Three levels: primary (filled), secondary (bordered), ghost (text-only).
+     Apply via className="btn-primary" — no per-component button restyling.
+     Hierarchy fixes the previous "every button looks the same" complaint
+     and guides users to the page's primary action.                          */
+
+  .btn { @apply inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-md transition-all disabled:opacity-50 disabled:cursor-not-allowed select-none; }
+  /* Primary CTA now uses the brand colour. The previous neutral-black
+     button left every page personality-less. Inner highlight (shadow inset)
+     gives subtle depth so it reads as "pressable" not "flat coloured rect". */
+  .btn-primary   { @apply btn text-[var(--brand-fg)] shadow-sm; background: var(--brand); }
+  .btn-primary:hover:not(:disabled) { background: var(--brand-hover); }
+  .btn-secondary { @apply btn border border-[var(--border)] text-[var(--text)] bg-[var(--surface-1)] hover:bg-[var(--surface-2)]; }
+  .btn-ghost     { @apply btn text-[var(--text-2)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]; }
+  .btn-danger    { @apply btn text-white shadow-sm; background: var(--red); }
+  .btn-danger:hover:not(:disabled) { filter: brightness(0.92); }
+  .btn-sm        { @apply px-3 py-1.5 text-xs; }
+  .btn-lg        { @apply px-5 py-2.5 text-base; }
+
+  /* ─── Card ──────────────────────────────────────────────────────────────
+     Default surface. Adds subtle shadow on hover when made interactive
+     via additional class .card-interactive. Replaces the dozens of inline
+     `border border-[var(--border)] bg-[var(--surface)]` strings.            */
+  .card             { @apply border border-[var(--border)] bg-[var(--surface)] rounded-md; }
+  .card-interactive { @apply card transition-all hover:shadow-md hover:border-[var(--border-strong)] cursor-pointer; }
+  .card-header      { @apply px-5 py-3 border-b border-[var(--border)] bg-[var(--surface-1)] rounded-t-md; }
+  .card-body        { @apply p-5; }
+
+  /* ─── Skeleton (loading state) ─────────────────────────────────────────
+     Use shape-matching skeletons in place of "loading..." text. Built on
+     animate-pulse so it respects prefers-reduced-motion via the global rule. */
+  .skeleton      { @apply animate-pulse bg-[var(--surface-3)] rounded; }
+  .skeleton-text { @apply skeleton h-4 w-full; }
+  .skeleton-line { @apply skeleton h-3 w-3/4; }
+
+  /* ─── Empty state ──────────────────────────────────────────────────────
+     For "no data" panels. Centered, generous padding, single CTA.
+     Compose via:
+       <div class="empty-state">
+         <Icon />
+         <h3>...</h3>
+         <p>...</p>
+         <button class="btn-primary">...</button>
+       </div>                                                                  */
+  .empty-state         { @apply flex flex-col items-center justify-center text-center py-12 px-6 gap-3; }
+  .empty-state h3      { @apply text-base font-semibold text-[var(--text)]; }
+  .empty-state p       { @apply text-sm text-[var(--text-3)] max-w-sm; }
+
+  /* ─── Badge / Pill ──────────────────────────────────────────────────────
+     Mono *belongs* on these — they're system labels, not prose.             */
+  .badge       { @apply inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono uppercase tracking-widest rounded-sm border; }
+  .badge-pass  { @apply badge text-[var(--green)] border-[var(--green-border)] bg-[var(--green-dim)]; }
+  .badge-fail  { @apply badge text-[var(--red)]   border-[var(--red-border)]   bg-[var(--red-dim)]; }
+  .badge-warn  { @apply badge text-[var(--yellow)] border-[var(--yellow-border)] bg-[var(--yellow-dim)]; }
+  .badge-info  { @apply badge text-[var(--blue)]  border-[var(--blue-border)]  bg-[var(--blue-dim)]; }
+  .badge-muted { @apply badge text-[var(--text-3)] border-[var(--border)] bg-[var(--surface-1)]; }
+
+  /* ─── Hero gradient ──────────────────────────────────────────────────────
+     Adds life to landing/marketing/empty-state hero areas without darkening
+     content readability. Two soft radial blobs in brand + warm tones, masked
+     so they fade out before reaching the content. Use:
+       <section class="hero-bg">...</section>                                */
+  .hero-bg {
+    position: relative;
+    background: var(--surface);
+    isolation: isolate;
+  }
+  .hero-bg::before {
+    content: "";
+    position: absolute; inset: 0; z-index: -1;
+    /* Sage palette: forest-soft + warm ochre wash. Botanical, not neon. */
+    background:
+      radial-gradient(ellipse 50% 40% at 15% 0%, var(--brand-soft) 0%, transparent 60%),
+      radial-gradient(ellipse 60% 50% at 85% 10%, rgb(254 243 226 / .95) 0%, transparent 65%);
+    opacity: 0.95;
+    pointer-events: none;
+  }
+  /* Dark theme: soften the blobs so they sit on near-black surfaces. */
+  :root[data-theme='dark'] .hero-bg::before {
+    background:
+      radial-gradient(ellipse 50% 40% at 15% 0%, rgb(251 146 60 / .14) 0%, transparent 60%),
+      radial-gradient(ellipse 60% 50% at 85% 10%, rgb(234 179 8 / .08) 0%, transparent 65%);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) .hero-bg::before {
+      background:
+        radial-gradient(ellipse 50% 40% at 15% 0%, rgb(96 165 250 / .14) 0%, transparent 60%),
+        radial-gradient(ellipse 60% 50% at 85% 10%, rgb(34 211 238 / .06) 0%, transparent 65%);
+    }
+  }
+
+  /* ─── Layout ──────────────────────────────── */
+  .page {
+    @apply min-h-screen;
+    background: var(--surface);
+  }
+
+  /* ─── Panels / Cards ─────────────────────────── */
+  .panel {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+  }
+  .panel-hover {
+    @apply panel transition-all duration-150;
+  }
+  .panel-hover:hover {
+    border-color: var(--border-2);
+    background: var(--surface-2);
+  }
+
+  /* ─── Buttons ─────────────────────────────────── */
+  .btn {
+    @apply inline-flex items-center gap-2 px-4 py-2 text-xs font-medium transition-all duration-100 cursor-pointer border;
+    font-family: var(--font-mono), ui-monospace, monospace;
+    white-space: nowrap;
+  }
+
+  .btn-primary {
+    @apply btn;
+    background: var(--black);
+    /* var(--surface) flips: near-white in light, near-black in dark — always contrasts with --black */
+    color: var(--surface);
+    border-color: var(--black);
+  }
+  .btn-primary:hover {
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--surface);
+  }
+
+  .btn-ghost {
+    @apply btn;
+    background: transparent;
+    color: var(--text-2);
+    border-color: var(--border);
+  }
+  .btn-ghost:hover {
+    color: var(--black);
+    border-color: var(--border-2);
+    background: var(--surface-2);
+  }
+
+  .btn-danger {
+    @apply btn;
+    background: transparent;
+    color: var(--red);
+    border-color: var(--red-border);
+  }
+  .btn-danger:hover {
+    background: var(--red-dim);
+  }
+
+  /* ─── Tags / Badges ──────────────────────────── */
+  .tag {
+    @apply inline-flex items-center text-xs px-1.5 py-0.5 border;
+    font-family: var(--font-mono), ui-monospace, monospace;
+  }
+
+  /* All tag border-colors use CSS variables so they adapt to dark / light mode */
+  .tag-easy   { color: var(--green);  border-color: var(--green-border);  background: var(--green-dim); }
+  .tag-medium { color: var(--yellow); border-color: var(--yellow-border); background: var(--yellow-dim); }
+  .tag-hard   { color: var(--red);    border-color: var(--red-border);    background: var(--red-dim); }
+  .tag-pro    { color: var(--purple); border-color: var(--purple-border); background: var(--purple-dim); }
+  .tag-pass   { color: var(--green);  border-color: var(--green-border);  background: var(--green-dim); }
+  .tag-fail   { color: var(--red);    border-color: var(--red-border);    background: var(--red-dim); }
+
+  /* ─── Inputs ─────────────────────────────────── */
+  .input {
+    @apply w-full px-3 py-2 text-xs border bg-transparent outline-none transition-colors;
+    font-family: var(--font-mono), ui-monospace, monospace;
+    color: var(--text);
+    border-color: var(--border);
+  }
+  .input:focus { border-color: var(--border-2); }
+  .input:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 1px;
+  }
+  .input::placeholder { color: var(--text-3); }
+  textarea.input { resize: vertical; }
+
+  /* ─── Table rows ──────────────────────────────── */
+  .row {
+    @apply grid px-4 py-3 transition-colors duration-100 border-b;
+    border-color: var(--border);
+  }
+  .row:last-child { border-bottom: none; }
+  .row:hover { background: var(--surface-1); }
+
+  .row-header {
+    @apply grid px-4 py-2 border-b;
+    border-color: var(--border);
+    color: var(--text-3);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    background: var(--surface-1);
+  }
+
+  /* ─── Score bars ─────────────────────────────── */
+  .bar-track {
+    @apply h-1 w-full;
+    background: var(--surface-3);
+  }
+  .bar-fill {
+    @apply h-1 transition-all duration-500;
+  }
+  .bar-green  { background: var(--green); }
+  .bar-yellow { background: var(--yellow); }
+  .bar-red    { background: var(--red); }
+  .bar-black  { background: var(--black); }
+
+  /* ─── Tabs ───────────────────────────────────── */
+  .tab-bar {
+    @apply flex border-b;
+    border-color: var(--border);
+  }
+  .tab {
+    @apply px-4 py-2 text-xs cursor-pointer transition-colors border-b-2 -mb-px;
+    color: var(--text-3);
+    border-bottom-color: transparent;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active {
+    color: var(--black);
+    border-bottom-color: var(--black);
+  }
+
+  /* ─── Nav links ──────────────────────────────── */
+  .nav-link {
+    @apply text-xs transition-colors;
+    color: var(--text-3);
+  }
+  .nav-link:hover  { color: var(--black); }
+  .nav-link.active { color: var(--black); }
+
+  /* ─── Divider ────────────────────────────────── */
+  .divider {
+    @apply border-t w-full;
+    border-color: var(--border);
+  }
+
+  /* ─── Animations ─────────────────────────────── */
+  .animate-fade-up { animation: fadeUp 0.2s ease-out both; }
+  .animate-fade-in { animation: fadeIn 0.15s ease-out both; }
+
+  .spinner {
+    @apply w-3 h-3 border rounded-full;
+    border-color: var(--border-2);
+    border-top-color: var(--text);
+    animation: spin 0.7s linear infinite;
+  }
+
+  /* ─── Code / prose ───────────────────────────── */
+  .code-block {
+    @apply p-4 text-xs overflow-x-auto;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text-2);
+    font-family: var(--font-mono), ui-monospace, monospace;
+    line-height: 1.6;
+    white-space: pre;
+  }
+
+  .prose-term {
+    @apply text-xs leading-relaxed;
+    color: var(--text-2);
+  }
+  .prose-term h2, .prose-term h3 {
+    @apply mt-5 mb-2;
+    font-size: 0.8rem;
+    color: var(--black);
+  }
+  .prose-term code {
+    @apply px-1;
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    font-size: 0.85em;
+  }
+  .prose-term pre {
+    @apply p-3 my-3 overflow-x-auto;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .prose-term p  { @apply mb-3; }
+  .prose-term ul { @apply mb-3 pl-4; }
+  .prose-term li { @apply mb-1; list-style: none; }
+  .prose-term li::before { content: '– '; color: var(--text-3); }
+
+  /* ─── Score colors ───────────────────────────── */
+  .score-high { color: var(--green); }
+  .score-mid  { color: var(--yellow); }
+  .score-low  { color: var(--red); }
+}

@@ -1,0 +1,5 @@
+# PgBouncer userlist — MD5 password format: "md5" + md5(password + username)
+# Dev password is "secret" for user "agentcode"
+# Generate for production: echo -n "yourpasswordagentcode" | md5sum → prefix with "md5"
+# IMPORTANT: Replace this hash with the production password hash before deploying.
+"agentcode" "md5b8e21b2f7dde14f3e0e1a0b16af6d94b"

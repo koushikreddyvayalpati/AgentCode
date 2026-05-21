@@ -1,0 +1,69 @@
+# Fly.io configuration for the AgentCode API server.
+# Deploy: flyctl deploy --config infra/fly/fly.api.toml --dockerfile infra/docker/Dockerfile.api
+# Secrets: flyctl secrets set KEY=value --app agentcode-api
+
+app = "agentcode-api"
+primary_region = "sjc"   # San Jose — closest active Fly.io region to Supabase us-west-2 (Oregon)
+
+[build]
+  # Paths are relative to this fly.toml's location (infra/fly/).
+  # context = repo root (agentcode/) so Dockerfile can COPY backend/ correctly.
+  dockerfile = "../docker/Dockerfile.api"
+  context    = "../.."
+
+[env]
+  PORT = "8080"
+  ENV  = "production"
+  # DB_MAX_CONNS is lower per pod — PgBouncer (Supabase pooler) handles multiplexing
+  DB_MAX_CONNS          = "10"
+  DB_MIN_CONNS          = "2"
+  DB_MAX_CONN_IDLE_SECS = "300"
+  CLAUDE_MODEL          = "claude-sonnet-4-6"
+  CLAUDE_MAX_TOKENS_EVAL = "800"
+  CLAUDE_RATE_PER_USER  = "10"
+  E2B_MAX_RUNTIME_SECS  = "600"
+
+# All secrets are set via: flyctl secrets set KEY=value --app agentcode-api
+# Required secrets:
+#   DATABASE_URL          → Supabase transaction pooler URL
+#   READ_DATABASE_URL     → Supabase read replica URL (optional)
+#   REDIS_URL             → Upstash Redis URL (rediss://)
+#   JWT_PRIVATE_KEY       → RS256 PEM (newlines as \n)
+#   JWT_PUBLIC_KEY        → RS256 PEM (newlines as \n)
+#   GITHUB_CLIENT_ID
+#   GITHUB_CLIENT_SECRET
+#   CLAUDE_API_KEY
+#   E2B_API_KEY
+#   STRIPE_SECRET_KEY
+#   STRIPE_WEBHOOK_SECRET
+#   STRIPE_PRO_MONTHLY_PRICE_ID
+#   STRIPE_PRO_ANNUAL_PRICE_ID
+#   FRONTEND_URL          → https://agentcode.io
+#   ALLOWED_ORIGINS       → https://agentcode.io
+
+[http_service]
+  internal_port        = 8080
+  force_https          = true
+  auto_stop_machines   = false   # Always keep at least 2 machines running
+  auto_start_machines  = true
+  min_machines_running = 2
+
+  [http_service.concurrency]
+    type       = "requests"
+    hard_limit = 250   # max concurrent requests per machine before load balancing
+    soft_limit = 200
+
+[[vm]]
+  size   = "shared-cpu-2x"
+  memory = "512mb"
+  count  = 2   # Start with 2; scale with: flyctl scale count N --app agentcode-api
+
+[checks]
+  [checks.health]
+    grace_period = "10s"
+    interval     = "30s"
+    method       = "GET"
+    path         = "/health"
+    port         = 8080
+    timeout      = "5s"
+    type         = "http"

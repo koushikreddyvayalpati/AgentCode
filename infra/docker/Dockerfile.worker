@@ -1,0 +1,24 @@
+# Build context: agentcode/ (repo root)
+# Deploy:        flyctl deploy --config infra/fly/fly.worker.toml
+#
+# Same shape as Dockerfile.api but builds the worker binary. They could share
+# a multi-build single file but keeping them split keeps each Fly app's
+# rebuild path independent — a frontend-only change doesn't rebuild the worker.
+FROM golang:1.25-alpine AS builder
+WORKDIR /app
+
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+
+COPY backend/ .
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -buildvcs=false -tags 'osusergo,netgo' \
+    -ldflags="-w -s" -o /worker ./cmd/worker
+
+FROM scratch
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+USER 65532:65532
+COPY --from=builder /worker /worker
+ENTRYPOINT ["/worker"]

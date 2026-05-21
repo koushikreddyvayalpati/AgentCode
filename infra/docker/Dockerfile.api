@@ -1,0 +1,41 @@
+# Build context: agentcode/ (repo root)
+# Deploy:        flyctl deploy --config infra/fly/fly.api.toml
+#
+# Two-stage build: golang:alpine compiles, scratch runs the final ~15 MB binary.
+# Statically linked (CGO_ENABLED=0) + stripped symbols (-w -s) keeps the image
+# small enough that pull time is dominated by network setup, not bytes.
+FROM golang:1.25-alpine AS builder
+WORKDIR /app
+
+# Dependency-only copy first → layer caches on go.sum changes, not source edits.
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+
+# Source tree second.
+COPY backend/ .
+
+# Pin the build path with -trimpath so binary doesn't leak local paths.
+# -buildvcs=false skips git metadata to avoid noise + slight size win.
+# Tags 'osusergo,netgo' force pure-Go DNS + user lookups so scratch works.
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -buildvcs=false -tags 'osusergo,netgo' \
+    -ldflags="-w -s" -o /api ./cmd/api
+
+# ──────────────────────────────────────────────────────────────────────────
+# Runtime: distroless-style scratch image
+FROM scratch
+
+# CA bundle so outbound TLS (Anthropic, Stripe, Resend, Sentry) works.
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+
+# Timezone DB so time.LoadLocation("UTC") and friends work for the streak
+# calendar's date math. Without this the binary panics on the first call.
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+
+# Non-root user (id matches a built-in uid in distroless conventions).
+# scratch doesn't have /etc/passwd, but Fly + Kubernetes honour numeric uids.
+USER 65532:65532
+
+COPY --from=builder /api /api
+EXPOSE 8080
+ENTRYPOINT ["/api"]

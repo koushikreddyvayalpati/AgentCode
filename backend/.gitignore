@@ -1,0 +1,6 @@
+.env
+# JWT signing keys — NEVER commit. Load from secret manager / env vars.
+# Generate: openssl genrsa -out private.pem 2048 && openssl rsa -in private.pem -pubout -out public.pem
+# Then base64-encode and store in JWT_PRIVATE_KEY / JWT_PUBLIC_KEY env vars.
+*.pem
+bin/
