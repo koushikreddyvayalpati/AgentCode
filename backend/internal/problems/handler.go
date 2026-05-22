@@ -36,9 +36,12 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(q.Get("offset"))
 
 	// Bound pagination — at 1M users, a single client asking for offset=10M
-	// would force a full table scan. Cap aggressively; legit users page in
-	// chunks of 50 so even offset=1000 covers 20 pages of results.
-	if limit <= 0 || limit > 100 {
+	// would force a full table scan. The problem bank itself is a curated,
+	// bounded catalogue (roadmap caps it around ~200), so a generous limit
+	// lets the /problems page render the whole bank in one request and do
+	// discovery client-side via the filter bar — no pagination UI needed.
+	// 500 leaves headroom well past the roadmap target.
+	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
 	if offset < 0 || offset > 5_000 {

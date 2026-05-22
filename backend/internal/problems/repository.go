@@ -49,8 +49,12 @@ func (r *Repository) ListGlobal(ctx context.Context, params ListParams) ([]Probl
 		where += " AND pr.title ILIKE " + addArg("%"+params.Search+"%")
 	}
 
+	// Defence-in-depth limit clamp. The handler already bounds this, but the
+	// repo enforces its own ceiling so a future caller can't issue an
+	// unbounded scan. 500 matches the handler cap — high enough to render
+	// the whole curated problem bank in one page, low enough to bound cost.
 	limit := params.Limit
-	if limit == 0 || limit > 100 {
+	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
 	offset := params.Offset

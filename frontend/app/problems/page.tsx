@@ -29,7 +29,12 @@ async function ProblemData({ searchParams }: Props) {
       difficulty: searchParams.difficulty,
       category:   searchParams.category,
       search:     searchParams.search,
-      limit:      50,
+      // The problem bank is a curated catalogue (~60 today, roadmap ~200).
+      // Fetch the whole bank in one request — the filter bar handles
+      // discovery client-side, so no "load more" pagination is needed.
+      // Backend caps this at 500; bumping the bank past that would be the
+      // trigger to add real pagination.
+      limit:      300,
     },
     token,
   )
