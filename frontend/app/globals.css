@@ -628,4 +628,12 @@
   .score-high { color: var(--green); }
   .score-mid  { color: var(--yellow); }
   .score-low  { color: var(--red); }
+
+  /* ─── Hidden scrollbar (horizontal filter strips, chip rows) ────
+     Cross-browser: WebKit/Blink hide the scrollbar element, Firefox uses
+     the `scrollbar-width` property. Element still scrolls — keyboard,
+     wheel, and touch all work. Use only on visually-overflowing strips
+     where a scrollbar would add noise (e.g. topic filter row). */
+  .no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
 }

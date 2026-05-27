@@ -1,7 +1,7 @@
 'use client'
 
 import { useRouter, usePathname, useSearchParams } from 'next/navigation'
-import { useCallback, useTransition, useRef, useEffect, useState, useMemo } from 'react'
+import { useCallback, useTransition, useMemo } from 'react'
 
 const CATEGORIES = [
   { value: '',                   label: 'All' },
@@ -45,14 +45,6 @@ export default function ProblemFiltersBar() {
     return n
   }, [activeDifficulty, activeCategory, activeSearch])
 
-  // Local controlled state for search; debounced push to router.
-  const [searchValue, setSearchValue] = useState(activeSearch)
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  useEffect(() => {
-    setSearchValue(activeSearch)
-  }, [activeSearch])
-
   const buildHref = useCallback((overrides: Record<string, string>) => {
     const p = new URLSearchParams(searchParams.toString())
     for (const [k, v] of Object.entries(overrides)) {
@@ -74,75 +66,19 @@ export default function ProblemFiltersBar() {
 
   const clearAll = () => navigate(pathname)
 
-  const handleSearchChange = (value: string) => {
-    setSearchValue(value)
-    if (debounceRef.current) clearTimeout(debounceRef.current)
-    debounceRef.current = setTimeout(() => {
-      navigate(buildHref({ search: value }))
-    }, 300)
-  }
-
-  useEffect(() => () => {
-    if (debounceRef.current) clearTimeout(debounceRef.current)
-  }, [])
-
   return (
     <div
       className="sticky top-[49px] z-40 border-b border-[var(--border)] bg-[var(--surface-1)]/95 backdrop-blur-sm transition-opacity"
       style={{ opacity: isPending ? 0.7 : 1 }}
     >
-      <div className="max-w-6xl mx-auto px-6 py-3 space-y-3">
+      <div className="max-w-6xl mx-auto px-6 py-2.5">
 
-        {/* Row 1 — section heading + search + clear */}
-        <div className="flex items-center gap-4 flex-wrap">
-          <div className="flex items-center gap-2 min-w-0">
-            <h2 className="text-sm font-semibold text-[var(--text)] tracking-tight">
-              Problems
-            </h2>
-            <span className="text-xs text-[var(--text-3)] font-medium px-2 py-0.5 border border-[var(--border)] rounded-sm">
-              {activeFilterCount === 0 ? 'all' : `${activeFilterCount} active`}
-            </span>
-            {isPending && (
-              <span className="text-xs text-[var(--text-3)] animate-pulse">loading…</span>
-            )}
-          </div>
-
-          {/* Search box — bigger, with icon and clear */}
-          <div className="relative flex-1 min-w-[200px] max-w-md ml-auto">
-            <svg
-              className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--text-3)]"
-              viewBox="0 0 20 20" fill="currentColor" aria-hidden
-            >
-              <path fillRule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.817-4.817A6 6 0 012 8z" clipRule="evenodd" />
-            </svg>
-            <label htmlFor="problem-search" className="sr-only">Search problems</label>
-            <input
-              id="problem-search"
-              type="search"
-              value={searchValue}
-              onChange={e => handleSearchChange(e.target.value)}
-              placeholder="Search problems by title, topic, or company…"
-              className="w-full text-sm pl-9 pr-3 py-2 bg-[var(--surface)] border border-[var(--border)] rounded-sm text-[var(--text)] placeholder:text-[var(--text-3)] focus:outline-none focus:border-[var(--brand)] focus:bg-[var(--surface-1)] transition-colors"
-            />
-          </div>
-
-          {hasFilter && (
-            <button
-              onClick={clearAll}
-              className="text-xs font-medium text-[var(--text-3)] hover:text-[var(--text)] transition-colors shrink-0"
-            >
-              Clear all
-            </button>
-          )}
-        </div>
-
-        {/* Row 2 — difficulty + categories */}
-        <div className="flex items-center gap-4 flex-wrap">
-          {/* Difficulty — segmented control */}
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs uppercase tracking-wider text-[var(--text-3)] font-medium mr-1">
-              Difficulty
-            </span>
+        {/* Single row — difficulty (fixed-width left) + topic (scrollable middle)
+            + status / clear (fixed-width right). Search lives in the page header
+            above, so the sticky bar can stay tight. */}
+        <div className="flex items-center gap-3 min-w-0">
+          {/* Difficulty — compact, no label (color-coded dots make it obvious) */}
+          <div className="flex items-center gap-1.5 flex-shrink-0">
             {DIFFICULTIES.map(diff => {
               const active = activeDifficulty === diff
               const t = DIFF_TOKENS[diff]
@@ -151,7 +87,9 @@ export default function ProblemFiltersBar() {
                   key={diff}
                   onClick={() => toggleDifficulty(diff)}
                   aria-pressed={active}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 border rounded-sm capitalize transition-colors"
+                  aria-label={`Difficulty: ${diff}`}
+                  title={`Filter by ${diff} difficulty`}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1 border rounded-full capitalize transition-colors"
                   style={active ? {
                     background: t.bg, borderColor: t.border, color: t.text,
                   } : {
@@ -170,35 +108,72 @@ export default function ProblemFiltersBar() {
             })}
           </div>
 
-          <div className="hidden md:block w-px h-5 bg-[var(--border)]" />
+          <div className="w-px h-5 bg-[var(--border)] flex-shrink-0" />
 
-          {/* Categories — horizontally scrollable on narrow screens */}
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-xs uppercase tracking-wider text-[var(--text-3)] font-medium mr-1">
-              Topic
-            </span>
-            {CATEGORIES.map(cat => {
-              const active = activeCategory === cat.value
-              return (
-                <button
-                  key={cat.value || 'all'}
-                  onClick={() => selectCategory(cat.value)}
-                  aria-pressed={active}
-                  className="text-xs font-medium px-2.5 py-1 border rounded-sm transition-colors"
-                  style={active ? {
-                    background: 'var(--brand-soft)',
-                    borderColor: 'var(--brand-border)',
-                    color: 'var(--brand)',
-                  } : {
-                    background: 'transparent',
-                    borderColor: 'var(--border)',
-                    color: 'var(--text-3)',
-                  }}
-                >
-                  {cat.label}
-                </button>
-              )
-            })}
+          {/* Topic — horizontal scroll instead of flex-wrap. Fade-out gradient
+              on the right edge hints at overflow on viewports where it clips.
+              `min-w-0` on the parent lets this child actually shrink. */}
+          <div className="relative flex-1 min-w-0">
+            <div
+              className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pr-6"
+              role="tablist"
+              aria-label="Topic filter"
+            >
+              {CATEGORIES.map(cat => {
+                const active = activeCategory === cat.value
+                return (
+                  <button
+                    key={cat.value || 'all'}
+                    onClick={() => selectCategory(cat.value)}
+                    aria-pressed={active}
+                    role="tab"
+                    className="text-xs font-medium px-3 py-1 border rounded-full transition-colors whitespace-nowrap flex-shrink-0"
+                    style={active ? {
+                      background: 'var(--brand-soft)',
+                      borderColor: 'var(--brand-border)',
+                      color: 'var(--brand)',
+                    } : {
+                      background: 'transparent',
+                      borderColor: 'var(--border)',
+                      color: 'var(--text-3)',
+                    }}
+                  >
+                    {cat.label}
+                  </button>
+                )
+              })}
+            </div>
+            {/* Right-edge fade — subtle affordance that more topics may be
+                hidden offscreen. Hidden when content fits (no overflow). */}
+            <div
+              aria-hidden
+              className="pointer-events-none absolute right-0 top-0 bottom-0 w-8 bg-gradient-to-l from-[var(--surface-1)] to-transparent"
+            />
+          </div>
+
+          {/* Filter status + clear — pinned to the right so they stay reachable
+              regardless of how far the topic strip has scrolled. */}
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {activeFilterCount > 0 && (
+              <span
+                className="inline-flex items-center gap-1.5 text-[11px] text-[var(--brand)] font-medium px-2 py-0.5 border border-[var(--brand-border)] bg-[var(--brand-soft)] rounded-full"
+                aria-label={`${activeFilterCount} active ${activeFilterCount === 1 ? 'filter' : 'filters'}`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--brand)]" />
+                {activeFilterCount}
+              </span>
+            )}
+            {isPending && (
+              <span className="text-[10px] uppercase tracking-widest text-[var(--text-3)] animate-pulse">…</span>
+            )}
+            {hasFilter && (
+              <button
+                onClick={clearAll}
+                className="text-xs font-medium text-[var(--text-3)] hover:text-[var(--text)] transition-colors"
+              >
+                Clear
+              </button>
+            )}
           </div>
         </div>
       </div>

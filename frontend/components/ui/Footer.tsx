@@ -14,7 +14,10 @@ export default function Footer() {
     <footer className="border-t border-[var(--border)] bg-[var(--surface-1)] py-6 mt-12">
       <div className="max-w-6xl mx-auto px-6 flex flex-wrap items-center justify-between gap-4 text-xs text-[var(--text-3)]">
         <div className="flex items-center gap-4 flex-wrap">
-          <span className="font-semibold text-[var(--text-2)]">AgentCode</span>
+          <span className="font-semibold">
+            <span className="text-[var(--text-2)]">Agent</span>
+            <span className="text-[var(--brand)]">Code</span>
+          </span>
           <Link href="/problems"     className="hover:text-[var(--text)] transition-colors">Problems</Link>
           <Link href="/leaderboard"  className="hover:text-[var(--text)] transition-colors">Leaderboard</Link>
           <Link href="/pricing"      className="hover:text-[var(--text)] transition-colors">Pricing</Link>

@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth'
 import { problems } from '@/lib/api'
 import ProblemList from '@/components/problems/ProblemList'
 import ProblemFiltersBar from '@/components/problems/ProblemFiltersBar'
+import ProblemSearchInput from '@/components/problems/ProblemSearchInput'
 import { NativeSponsorRow } from '@/components/ads/AdSlot'
 import OnboardingChecklist from '@/components/onboarding/OnboardingChecklist'
 
@@ -70,7 +71,24 @@ export default function ProblemsPage({ searchParams }: Props) {
         <ProblemFiltersBar />
       </Suspense>
 
-      <div className="max-w-5xl mx-auto px-6 py-5 space-y-4">
+      <div className="max-w-5xl mx-auto px-6 pt-8 pb-5 space-y-5">
+        {/* Page header — title on the left, search on the right. The search
+            box was promoted out of the sticky filter bar so the bar can stay
+            compact (single row of pills) while keeping search prominent. */}
+        <header className="flex items-end justify-between gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <h1 className="text-2xl font-bold tracking-tight text-[var(--text)]">Problem Bank</h1>
+            <p className="text-sm text-[var(--text-3)] mt-1">
+              Practice <span className="text-[var(--text-2)]">agentic-AI interview problems</span>. Pick by difficulty, topic, or company track.
+            </p>
+          </div>
+          {/* useSearchParams() requires Suspense in App Router server pages.
+              Inline boundary so the title renders even while NextRouter hydrates. */}
+          <Suspense fallback={<div className="w-full sm:w-80 md:w-96 h-9 bg-[var(--surface-1)] border border-[var(--border)] rounded-md animate-pulse" />}>
+            <ProblemSearchInput />
+          </Suspense>
+        </header>
+
         {/* Onboarding checklist — auto-hides when complete or dismissed,
             persisted to localStorage. Sits above sponsor + list so first-time
             users see it before scrolling. */}

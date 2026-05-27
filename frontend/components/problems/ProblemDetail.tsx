@@ -11,6 +11,7 @@ import ScoreCard from '@/components/feedback/ScoreCard'
 import FeedbackStream from '@/components/feedback/FeedbackStream'
 import SandboxOutput from '@/components/sandbox/SandboxOutput'
 import ProblemTypingChrome from '@/components/problems/ProblemTypingChrome'
+import CompanyChip from '@/components/problems/CompanyChip'
 import dynamic from 'next/dynamic'
 
 const MonacoEditor = dynamic(() => import('@monaco-editor/react'), { ssr: false })
@@ -459,67 +460,87 @@ export default function ProblemDetail({ problem }: Props) {
   return (
     <div className="h-[calc(100vh-49px)] flex flex-col overflow-hidden bg-[var(--surface)]">
 
-      {/* ── Combined top bar: breadcrumb + title + controls ───────── */}
+      {/* ── Top bar: breadcrumb + title + meta + actions ──────────────
+          Two-row layout with proper title hierarchy. Row 1 is a thin
+          breadcrumb strip; row 2 is title + meta pills + Interview CTA so
+          the actions are aligned with the title baseline instead of being
+          buried in a separate row at the top.
+       */}
       <div className="flex-shrink-0 border-b border-[var(--border)] bg-[var(--surface-1)]">
-        {/* Row 1 — breadcrumb + tags + actions */}
-        <div className="flex items-center justify-between gap-3 px-4 py-1.5 border-b border-[var(--border)]">
-          <div className="flex items-center gap-2 min-w-0">
-            <Link href="/problems" className="text-[10px] text-[var(--text-3)] hover:text-[var(--text-2)] flex-shrink-0 transition-colors">
-              ← problems
-            </Link>
-            <span className="text-[var(--border)]">·</span>
-            <span className={`text-[10px] px-1.5 py-0.5 border ${DIFF_STYLE[problem.difficulty]}`}>
-              {problem.difficulty}
-            </span>
-            <span className="text-[10px] text-[var(--text-3)] border border-[var(--border)] px-1.5 py-0.5 bg-[var(--surface)]">
-              {problem.problem_type}
-            </span>
-            <span className="text-xs text-[var(--text-3)] hidden md:block">
-              {problem.category.replace(/_/g, ' ')}
-            </span>
-            {problem.tier_required === 'pro' && (
-              <span className="text-[10px] px-1.5 py-0.5 border border-[var(--purple-border)] text-[var(--purple)] bg-[var(--purple-dim)]">
-                PRO
-              </span>
-            )}
-            {problem.company_tags?.length > 0 && (
-              <span className="hidden lg:flex items-center gap-1 ml-1">
-                {problem.company_tags.slice(0, 2).map(t => (
-                  <span key={t} className="text-[9px] text-[var(--text-3)] border border-[var(--border)] px-1.5 py-0.5 bg-[var(--surface)]">
-                    {t}
-                  </span>
-                ))}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2.5 flex-shrink-0">
+        {/* Row 1 — breadcrumb + best/avg stats. Always present, low weight. */}
+        <div className="flex items-center justify-between gap-3 px-4 py-1.5 border-b border-[var(--border)] text-[10px]">
+          <Link href="/problems" className="text-[var(--text-3)] hover:text-[var(--text-2)] transition-colors flex items-center gap-1">
+            <span aria-hidden>←</span> Problem bank
+          </Link>
+          <div className="flex items-center gap-3 tabular-nums">
             {problem.attempt_count > 0 && problem.avg_score > 0 && (
-              <span className="text-xs text-[var(--text-3)] hidden lg:block tabular-nums">
-                avg <span className={problem.avg_score >= 70 ? 'text-[var(--green)]' : problem.avg_score >= 50 ? 'text-[var(--yellow)]' : 'text-[var(--red)]'}>{Math.round(problem.avg_score)}</span>
-                <span className="opacity-50 ml-1">({problem.attempt_count})</span>
+              <span className="text-[var(--text-3)] hidden md:inline">
+                community avg{' '}
+                <span className={problem.avg_score >= 70 ? 'text-[var(--green)]' : problem.avg_score >= 50 ? 'text-[var(--yellow)]' : 'text-[var(--red)]'}>
+                  {Math.round(problem.avg_score)}
+                </span>
+                <span className="opacity-60 ml-1">({problem.attempt_count.toLocaleString()})</span>
               </span>
             )}
             {problem.best_score && problem.best_score > 0 && (
-              <span className="text-[10px] text-[var(--text-3)] hidden sm:block tabular-nums">
-                best <span className={problem.best_score >= 70 ? 'text-[var(--green)]' : 'text-[var(--yellow)]'}>{problem.best_score}</span>
+              <span className="text-[var(--text-3)]">
+                your best{' '}
+                <span className={problem.best_score >= 70 ? 'text-[var(--green)]' : 'text-[var(--yellow)]'}>
+                  {problem.best_score}
+                </span>
               </span>
             )}
-            <Link
-              href={`/interview/${problem.slug}`}
-              className="text-[10px] border border-[var(--green-border)] text-[var(--green)] hover:bg-[var(--green-dim)] px-2.5 py-1 transition-colors flex items-center gap-1.5"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--green)] animate-pulse" />
-              <span className="hidden sm:inline">Interview</span>
-            </Link>
           </div>
         </div>
 
-        {/* Row 2 — title (compact, single line) */}
-        <div className="px-4 py-2">
-          <h1 className="text-sm font-bold text-[var(--black)] tracking-tight leading-tight truncate">
-            {problem.title}
-          </h1>
+        {/* Row 2 — title (proper hierarchy) + meta pills + Interview CTA */}
+        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h1 className="text-base font-bold text-[var(--black)] tracking-tight leading-tight truncate">
+              {problem.title}
+            </h1>
+
+            {/* Meta pills — same visual language as the list page */}
+            <span
+              className={`text-[10px] font-medium uppercase tracking-wider px-2 py-0.5 border rounded-full capitalize flex-shrink-0 ${DIFF_STYLE[problem.difficulty]}`}
+            >
+              {problem.difficulty}
+            </span>
+            <span className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-3)] border border-[var(--border)] px-2 py-0.5 bg-[var(--surface)] rounded-full flex-shrink-0 hidden sm:inline-block">
+              {problem.problem_type}
+            </span>
+            <span className="text-[10px] text-[var(--text-3)] hidden lg:inline-block flex-shrink-0">
+              · {problem.category.replace(/_/g, ' ')}
+            </span>
+            {problem.tier_required === 'pro' && (
+              <span className="text-[10px] font-medium uppercase tracking-wider px-2 py-0.5 border border-[var(--purple-border)] text-[var(--purple)] bg-[var(--purple-dim)] rounded-full flex-shrink-0">
+                Pro
+              </span>
+            )}
+            {problem.company_tags?.length > 0 && (
+              <span className="hidden lg:flex items-center gap-1 ml-1 flex-shrink-0">
+                {problem.company_tags.slice(0, 3).map(t => <CompanyChip key={t} name={t} />)}
+                {problem.company_tags.length > 3 && (
+                  <span className="text-[9px] text-[var(--text-3)] tabular-nums" title={problem.company_tags.slice(3).join(', ')}>
+                    +{problem.company_tags.length - 3}
+                  </span>
+                )}
+              </span>
+            )}
+          </div>
+
+          {/* Interview CTA — promoted to a proper button. Filled saffron
+              (brand) draws the eye since this is the high-value action. */}
+          <Link
+            href={`/interview/${problem.slug}`}
+            className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-md border border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand)] hover:bg-[var(--brand)] hover:text-[var(--brand-fg)] hover:border-[var(--brand)] transition-colors flex-shrink-0"
+            title="Start a 45-minute mock interview on this problem"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--brand)] animate-pulse" aria-hidden />
+            <span className="hidden sm:inline">Start interview</span>
+            <span className="sm:hidden">Interview</span>
+            <span aria-hidden>→</span>
+          </Link>
         </div>
       </div>
 

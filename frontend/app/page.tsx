@@ -100,12 +100,12 @@ export default async function LandingPage() {
 
       {/* ── 1. Hero ─────────────────────────────────────────────────────── */}
       <section className="hero-bg">
-        <div className="max-w-6xl mx-auto px-6 pt-20 pb-14 md:pt-28 md:pb-20">
-          <div className="flex flex-col lg:flex-row gap-12 lg:gap-16 items-start">
+        <div className="max-w-6xl mx-auto px-6 pt-10 pb-12 md:pt-16 md:pb-20">
+          <div className="flex flex-col lg:flex-row gap-10 lg:gap-16 items-start">
 
             <div className="flex-1 min-w-0 max-w-xl">
-              <div className="inline-flex items-center gap-2 mb-6 text-xs font-medium text-[var(--brand)] border border-[var(--brand-border)] px-3 py-1.5 bg-[var(--brand-soft)] rounded-full">
-                <span className="w-1.5 h-1.5 rounded-full bg-[var(--brand)] inline-block" aria-hidden="true" />
+              <div className="inline-flex items-center gap-2 mb-5 text-xs font-medium text-[var(--brand)] border border-[var(--brand-border)] px-3 py-1.5 bg-[var(--brand-soft)] rounded-full">
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--brand)] inline-block animate-pulse" aria-hidden="true" />
                 Now in early access
               </div>
 
@@ -114,11 +114,32 @@ export default async function LandingPage() {
                 <span style={{ color: 'var(--brand)' }}>Practice the interview, don’t just read about it.</span>
               </h1>
 
-              <p className="text-lg text-[var(--text-2)] mb-8 leading-relaxed">
+              <p className="text-lg text-[var(--text-2)] mb-6 leading-relaxed">
                 AgentCode is the first platform where AI engineers <em>practice</em> agentic-AI interviews — production-grade problems, AI-graded against expert rubrics, with hire/no-hire verdicts.
               </p>
 
-              <div className="flex flex-wrap items-center gap-3 mb-6">
+              {/* Value props — three scannable reasons to choose AgentCode
+                  over reading another blog post. Token-driven check icon so
+                  dark mode keeps semantic green. */}
+              <ul className="space-y-2.5 mb-7" aria-label="Why AgentCode">
+                {[
+                  { k: 'AI-graded in 8 seconds', v: 'Same Claude model the top labs use, scoring you against a 5-criterion rubric — not a thumbs-up.' },
+                  { k: 'Real interview simulation', v: 'Pro mode runs a 45-min mock with follow-up questions and a hire / no-hire verdict at the end.' },
+                  { k: 'Built around production work', v: '60+ problems modelled on actual interviews at Anthropic, OpenAI, Google, and Cohere.' },
+                ].map(b => (
+                  <li key={b.k} className="flex items-start gap-2.5 text-sm">
+                    <svg className="w-4 h-4 flex-shrink-0 mt-0.5 text-[var(--brand)]" viewBox="0 0 20 20" fill="currentColor" aria-hidden>
+                      <path fillRule="evenodd" d="M16.704 5.29a1 1 0 010 1.42l-7.5 7.5a1 1 0 01-1.42 0l-3.5-3.5a1 1 0 011.42-1.42L8.5 12.08l6.79-6.79a1 1 0 011.414 0z" clipRule="evenodd" />
+                    </svg>
+                    <div className="min-w-0">
+                      <span className="font-semibold text-[var(--text)]">{b.k}.</span>{' '}
+                      <span className="text-[var(--text-2)]">{b.v}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+
+              <div className="flex flex-wrap items-center gap-3 mb-3">
                 <Link href="/login"    className="btn-primary btn-lg">Start practicing free</Link>
                 <Link href="/problems" className="btn-secondary btn-lg">See sample problems</Link>
               </div>

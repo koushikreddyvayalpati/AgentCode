@@ -70,9 +70,13 @@ export default function NavBar() {
       style={{ boxShadow: 'var(--shadow-sm)' }}
     >
       <div className="flex items-center gap-8">
-        <Link href="/" className="flex items-center gap-2 group">
-          <span className="text-[var(--black)] font-semibold text-base tracking-tight group-hover:text-[var(--text-2)] transition-colors">
-            AgentCode
+        <Link href="/" className="flex items-center gap-2 group" aria-label="AgentCode — home">
+          {/* Brand mark: "Agent" in foreground colour (auto-flips for dark mode
+              via --black token), "Code" in brand accent. Two spans so the
+              tokens cascade with the active theme without any JS. */}
+          <span className="font-semibold text-base tracking-tight">
+            <span className="text-[var(--black)] group-hover:text-[var(--text-2)] transition-colors">Agent</span>
+            <span className="text-[var(--brand)] group-hover:opacity-80 transition-opacity">Code</span>
           </span>
         </Link>
 

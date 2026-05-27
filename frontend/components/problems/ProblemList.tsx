@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { memo, useMemo, useEffect, useState } from 'react'
 import type { ProblemListItem } from '@/lib/api'
+import CompanyChip from './CompanyChip'
 
 interface Props { problems: ProblemListItem[] }
 
@@ -32,6 +33,7 @@ const DIFF_COLOR: Record<string, string> = {
   hard:   'var(--red)',
 }
 
+
 const DiffDot = memo(function DiffDot({ d }: { d: string }) {
   return (
     <span
@@ -53,7 +55,7 @@ const ProblemRow = memo(function ProblemRow({ p, i }: { p: ProblemListItem; i: n
   return (
     <Link
       href={`/problems/${p.slug}`}
-      className={`grid px-4 py-2.5 items-center transition-colors group cursor-pointer border-b border-[var(--border)] border-l-2 last:border-b-0 hover:bg-[var(--surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--blue)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface)] ${p.solved ? 'bg-[var(--green-dim)]' : ''}`}
+      className={`grid px-4 py-2 items-center transition-colors group cursor-pointer border-b border-[var(--border)] border-l-2 last:border-b-0 hover:bg-[var(--surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--blue)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface)] ${p.solved ? 'bg-[var(--green-dim)]' : ''}`}
       style={{ gridTemplateColumns: GRID_COLS, borderLeftColor: DIFF_COLOR[p.difficulty] ?? 'var(--border)' }}
     >
       <div className="text-xs text-[var(--text-3)] tabular-nums">
@@ -61,9 +63,13 @@ const ProblemRow = memo(function ProblemRow({ p, i }: { p: ProblemListItem; i: n
       </div>
 
       <div className="min-w-0 pr-3">
-        <div className="flex items-center gap-2">
+        {/* Single-line layout: diff-dot · title · PRO/✓ · company chips.
+            Companies now sit inline so each row is one line tall — saves
+            ~20px per row × N rows. `min-w-0` on the title lets it truncate
+            instead of pushing chips off-screen. */}
+        <div className="flex items-center gap-2 min-w-0">
           <DiffDot d={p.difficulty} />
-          <span className="text-sm text-[var(--text)] group-hover:text-[var(--black)] transition-colors truncate">
+          <span className="text-sm text-[var(--text)] group-hover:text-[var(--black)] transition-colors truncate min-w-0">
             {p.title}
           </span>
           {p.tier_required === 'pro' && (
@@ -72,16 +78,20 @@ const ProblemRow = memo(function ProblemRow({ p, i }: { p: ProblemListItem; i: n
           {p.solved === true && (
             <span className="flex-shrink-0 text-[var(--green)] text-[10px]" aria-label="Solved">✓</span>
           )}
+          {p.company_tags?.length > 0 && (
+            <span className="flex items-center gap-1 flex-shrink-0 ml-1">
+              {p.company_tags.slice(0, 3).map(t => <CompanyChip key={t} name={t} />)}
+              {p.company_tags.length > 3 && (
+                <span
+                  className="text-[9px] text-[var(--text-3)] tabular-nums"
+                  title={p.company_tags.slice(3).join(', ')}
+                >
+                  +{p.company_tags.length - 3}
+                </span>
+              )}
+            </span>
+          )}
         </div>
-        {p.company_tags?.length > 0 && (
-          <div className="flex gap-1 mt-1 pl-4">
-            {p.company_tags.slice(0, 3).map(t => (
-              <span key={t} className="text-[9px] text-[var(--text-3)] border border-[var(--border)] px-1 bg-[var(--surface-1)]">
-                {t}
-              </span>
-            ))}
-          </div>
-        )}
       </div>
 
       <div className="text-[11px] text-[var(--text-2)]">{TYPE_LABEL[p.problem_type] ?? p.problem_type}</div>
@@ -126,7 +136,7 @@ export default function ProblemList({ problems }: Props) {
 
   if (stats.total === 0) {
     return (
-      <div className="border border-[var(--border)] bg-[var(--surface)] py-16 px-6 text-center space-y-3">
+      <div className="border border-[var(--border)] rounded-lg bg-[var(--surface)] py-16 px-6 text-center space-y-3">
         <p className="text-sm font-semibold text-[var(--black)]">No problems match this filter</p>
         <p className="text-xs text-[var(--text-3)]">Try removing a filter or searching for a different topic.</p>
         <a
@@ -173,37 +183,54 @@ export default function ProblemList({ problems }: Props) {
         </div>
       )}
 
-      {/* Summary strip + progress */}
-      <div className="space-y-1.5">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
-          <span className="text-[var(--text-2)] font-semibold">{stats.total} problems</span>
-          <span className="text-[var(--border-2)]">·</span>
-          <span style={{ color: 'var(--green)' }}>{stats.easy} easy</span>
-          <span style={{ color: 'var(--yellow)' }}>{stats.medium} medium</span>
-          <span style={{ color: 'var(--red)' }}>{stats.hard} hard</span>
-          <span className="text-[var(--border-2)]">·</span>
-          <span className="text-[var(--text-3)]">{stats.free} free</span>
-          <span style={{ color: 'var(--purple)' }}>{stats.pro} pro</span>
-          {stats.solved > 0 && (
-            <>
-              <span className="text-[var(--border-2)]">·</span>
-              <span style={{ color: 'var(--green)' }} className="font-semibold">
-                {stats.solved}/{stats.total} solved ({stats.pct}%)
-              </span>
-            </>
-          )}
-        </div>
-        {stats.solved > 0 && (
-          <div className="h-px bg-[var(--border)] w-full overflow-hidden">
-            <div className="h-px bg-[var(--green)] transition-all duration-700" style={{ width: `${stats.pct}%` }} />
+      {/* Summary scorecard — grid of numeric tiles. Scales to more metrics
+          without becoming a wall of comma-separated text. Each tile is
+          token-driven so dark mode stays high-contrast automatically. */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        {[
+          { label: 'total',  value: stats.total,  tone: 'text-[var(--text)]'   },
+          { label: 'easy',   value: stats.easy,   tone: 'text-[var(--green)]'  },
+          { label: 'medium', value: stats.medium, tone: 'text-[var(--yellow)]' },
+          { label: 'hard',   value: stats.hard,   tone: 'text-[var(--red)]'    },
+          { label: 'free',   value: stats.free,   tone: 'text-[var(--text-2)]' },
+          { label: 'pro',    value: stats.pro,    tone: 'text-[var(--purple)]' },
+        ].map(t => (
+          <div
+            key={t.label}
+            className="border border-[var(--border)] rounded-lg bg-[var(--surface-1)] px-3 py-2.5"
+          >
+            <div className={`text-lg font-bold tabular-nums leading-none ${t.tone}`}>{t.value}</div>
+            <div className="text-[10px] uppercase tracking-widest text-[var(--text-3)] mt-1.5">{t.label}</div>
           </div>
-        )}
+        ))}
       </div>
 
-      {/* Table */}
-      <div className="border border-[var(--border)] bg-[var(--surface-1)]" style={{ boxShadow: 'var(--shadow)' }}>
+      {/* Personal progress — only renders when the viewer has solved
+          anything, so anonymous / new users don't see a 0% bar. */}
+      {stats.solved > 0 && (
+        <div className="border border-[var(--border)] rounded-lg bg-[var(--surface-1)] px-4 py-3">
+          <div className="flex items-baseline justify-between mb-2 gap-3">
+            <span className="text-[10px] uppercase tracking-widest text-[var(--text-3)]">your progress</span>
+            <span className="text-sm tabular-nums" style={{ color: 'var(--green)' }}>
+              <span className="font-bold">{stats.solved}</span>
+              <span className="text-[var(--text-3)] font-normal"> / {stats.total} solved · {stats.pct}%</span>
+            </span>
+          </div>
+          <div className="h-1.5 bg-[var(--surface-2)] rounded-full w-full overflow-hidden">
+            <div className="h-full bg-[var(--green)] rounded-full transition-all duration-700" style={{ width: `${stats.pct}%` }} />
+          </div>
+        </div>
+      )}
+
+      {/* Table — rounded shell, sticky header within its own scroll, dark/light
+          adaptive via tokens. overflow-hidden clips the inner header bg so it
+          respects the rounded corners. */}
+      <div
+        className="border border-[var(--border)] rounded-lg bg-[var(--surface-1)] overflow-hidden"
+        style={{ boxShadow: 'var(--shadow)' }}
+      >
         <div
-          className="grid px-4 py-2 text-[9px] uppercase tracking-widest text-[var(--text-3)] bg-[var(--surface-2)] border-b border-[var(--border)]"
+          className="grid px-4 py-2.5 text-[10px] uppercase tracking-widest text-[var(--text-3)] bg-[var(--surface-2)] border-b border-[var(--border)] font-medium"
           style={{ gridTemplateColumns: GRID_COLS }}
         >
           <div>#</div>

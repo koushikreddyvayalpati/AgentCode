@@ -53,8 +53,8 @@ export default function ProfileView({ profile, calendarDays = [], isSelf = false
   return (
     <div className="space-y-5">
       {/* Header card */}
-      <div className="border border-[var(--border)] p-5 flex items-start gap-5 bg-[var(--surface-1)]">
-        <div className="w-16 h-16 bg-[var(--surface-2)] overflow-hidden flex-shrink-0 border border-[var(--border)]">
+      <div className="border border-[var(--border)] rounded-lg p-5 flex items-start gap-5 bg-[var(--surface-1)]">
+        <div className="w-16 h-16 bg-[var(--surface-2)] overflow-hidden flex-shrink-0 border border-[var(--border)] rounded-md">
           {profile.avatar_url && (
             <Image src={profile.avatar_url} alt={profile.username} width={64} height={64} className="grayscale" />
           )}
@@ -121,13 +121,13 @@ export default function ProfileView({ profile, calendarDays = [], isSelf = false
       {(!isSelf || activeTab === 'overview') && (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {/* Skill Radar */}
-        <div className="border border-[var(--border)] p-5 bg-[var(--surface)]">
+        <div className="border border-[var(--border)] rounded-lg p-5 bg-[var(--surface)]">
           <div className="text-[10px] text-[var(--text-3)] uppercase tracking-widest mb-4">skill_radar</div>
           <SkillRadar skills={profile.skill_breakdown || []} />
         </div>
 
         {/* Stats table */}
-        <div className="border border-[var(--border)] p-5 bg-[var(--surface)]">
+        <div className="border border-[var(--border)] rounded-lg p-5 bg-[var(--surface)]">
           <div className="text-[10px] text-[var(--text-3)] uppercase tracking-widest mb-4">statistics</div>
           <div>
             {tableStats.map((s, i) => (
@@ -143,7 +143,7 @@ export default function ProfileView({ profile, calendarDays = [], isSelf = false
         </div>
 
         {/* Streak calendar */}
-        <div className="border border-[var(--border)] bg-[var(--surface)] p-5 md:col-span-2">
+        <div className="border border-[var(--border)] rounded-lg bg-[var(--surface)] p-5 md:col-span-2">
           <div className="text-[10px] text-[var(--text-3)] uppercase tracking-widest mb-4">activity_calendar</div>
           <StreakCalendar
             calendar={calendarDays}
@@ -154,7 +154,7 @@ export default function ProfileView({ profile, calendarDays = [], isSelf = false
 
         {/* Topic breakdown */}
         {profile.skill_breakdown && profile.skill_breakdown.length > 0 && (
-          <div className="border border-[var(--border)] bg-[var(--surface)] md:col-span-2">
+          <div className="border border-[var(--border)] rounded-lg bg-[var(--surface)] md:col-span-2 overflow-hidden">
             <div className="px-5 py-3 border-b border-[var(--border)] bg-[var(--surface-1)]">
               <span className="text-[10px] text-[var(--text-3)] uppercase tracking-widest">topic_breakdown</span>
             </div>
