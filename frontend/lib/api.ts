@@ -4,6 +4,12 @@ interface FetchOptions extends RequestInit {
   token?: string
   /** Next.js App Router cache (server Components only — stripped client-side). */
   next?: { revalidate?: number; tags?: string[] }
+  /**
+   * Override retry behaviour. Default: idempotent methods (GET/HEAD) retry up to
+   * 3 attempts; non-idempotent methods retry only if an X-Idempotency-Key is set.
+   * Set `retry: false` to disable, or `retry: { attempts: N }` to override.
+   */
+  retry?: false | { attempts?: number }
 }
 
 /** Strips any character outside printable ASCII (0x20–0x7E) so values are safe as HTTP header strings. */
@@ -12,8 +18,53 @@ function toHeaderSafe(value: string): string {
   return value.replace(/[^\x20-\x7E]/g, '')
 }
 
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504])
+
+/**
+ * Sleep that respects an AbortSignal. Resolves on timeout, rejects on abort.
+ * Without this, retry backoff would block unmounts / user cancels for seconds.
+ */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(t)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Parse Retry-After. Spec allows seconds-as-int OR HTTP-date. */
+function parseRetryAfter(header: string | null): number | null {
+  if (!header) return null
+  const secs = Number(header)
+  if (Number.isFinite(secs) && secs >= 0) return secs * 1000
+  const ts = Date.parse(header)
+  if (!Number.isNaN(ts)) return Math.max(0, ts - Date.now())
+  return null
+}
+
+/**
+ * Exponential backoff with full jitter. AWS Architecture Blog patterns —
+ * full jitter avoids retry storms when many clients hit a 503 simultaneously.
+ * Capped at 10s so a runaway retry can't block a unmount-pending React tree.
+ */
+function backoffMs(attempt: number): number {
+  const base = Math.min(10_000, 300 * 2 ** attempt)
+  return Math.floor(Math.random() * base)
+}
+
 async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T> {
-  const { token, next, ...fetchOptions } = options
+  const { token, next, retry, ...fetchOptions } = options
 
   const rawHeaders = (fetchOptions.headers as Record<string, string> | undefined) ?? {}
   // Sanitise every header value — guards against user-supplied data (e.g. idempotency keys)
@@ -32,21 +83,69 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
     headers['Authorization'] = `Bearer ${toHeaderSafe(token)}`
   }
 
+  const method = (fetchOptions.method ?? 'GET').toUpperCase()
+  const hasIdempotencyKey = Object.keys(safeExtra).some(
+    k => k.toLowerCase() === 'x-idempotency-key',
+  )
+  // Retry decision:
+  //   - retry: false        → never
+  //   - GET/HEAD/OPTIONS    → safe to retry on transient failures
+  //   - non-idempotent + Idempotency-Key → safe (server dedupes via key)
+  //   - everything else     → don't (could double-create resources)
+  const retryEnabled =
+    retry !== false &&
+    (IDEMPOTENT_METHODS.has(method) || hasIdempotencyKey)
+  const maxAttempts =
+    typeof retry === 'object' && retry.attempts ? retry.attempts : retryEnabled ? 3 : 1
+
   const isServer = typeof window === 'undefined'
 
-  const res = await fetch(`${API_URL}${path}`, {
-    ...fetchOptions,
-    ...(isServer && next ? { next } : {}),
-    headers,
-    credentials: 'include',
-  })
+  let lastErr: unknown
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(`${API_URL}${path}`, {
+        ...fetchOptions,
+        ...(isServer && next ? { next } : {}),
+        headers,
+        credentials: 'include',
+      })
 
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({ error: 'Request failed' }))
-    throw new Error(error.error || `HTTP ${res.status}`)
+      if (res.ok) {
+        // 204 / 205 / HEAD have no body. Return undefined cast — callers
+        // already type these as `void`.
+        if (res.status === 204 || res.status === 205 || method === 'HEAD') {
+          return undefined as T
+        }
+        return res.json()
+      }
+
+      // Retryable status? If so, honour Retry-After (429/503) before backoff.
+      if (retryEnabled && RETRYABLE_STATUS.has(res.status) && attempt < maxAttempts - 1) {
+        const ra = parseRetryAfter(res.headers.get('Retry-After'))
+        await sleep(ra ?? backoffMs(attempt), fetchOptions.signal as AbortSignal | undefined)
+        continue
+      }
+
+      const error = await res.json().catch(() => ({ error: 'Request failed' }))
+      throw new Error(error.error || `HTTP ${res.status}`)
+    } catch (err) {
+      // AbortError bubbles up immediately — never retry a user-cancelled request.
+      if ((err as Error)?.name === 'AbortError') throw err
+
+      lastErr = err
+
+      // Network errors (DNS, TCP reset, offline) surface as TypeError. Retry
+      // those for idempotent methods; otherwise rethrow.
+      const isNetworkError = err instanceof TypeError
+      if (retryEnabled && isNetworkError && attempt < maxAttempts - 1) {
+        await sleep(backoffMs(attempt), fetchOptions.signal as AbortSignal | undefined)
+        continue
+      }
+      throw err
+    }
   }
-
-  return res.json()
+  // Exhausted attempts on a retryable status — surface the last error.
+  throw lastErr instanceof Error ? lastErr : new Error('Request failed after retries')
 }
 
 // Auth

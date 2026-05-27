@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux
@@ -209,6 +210,51 @@ func main() {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 
+	// Readiness probe — distinct from liveness. Returns 503 if a downstream
+	// dependency the API can't function without is unreachable. Used by load
+	// balancers / orchestrators (Fly.io, k8s) to decide whether to send
+	// traffic. Liveness (/health, /livez) stays "process is alive" so we
+	// don't get restart-looped during a transient Postgres blip.
+	//
+	// Short, independent timeouts: a slow check shouldn't make the probe
+	// itself time out and trigger a false-negative cascade.
+	readyz := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+
+		type check struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error,omitempty"`
+		}
+		out := struct {
+			Postgres check `json:"postgres"`
+			Redis    check `json:"redis"`
+		}{}
+
+		pgCtx, pgCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer pgCancel()
+		if err := pool.Ping(pgCtx); err != nil {
+			out.Postgres = check{OK: false, Error: err.Error()}
+		} else {
+			out.Postgres = check{OK: true}
+		}
+
+		rCtx, rCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer rCancel()
+		if err := rdb.Ping(rCtx).Err(); err != nil {
+			out.Redis = check{OK: false, Error: err.Error()}
+		} else {
+			out.Redis = check{OK: true}
+		}
+
+		status := http.StatusOK
+		if !out.Postgres.OK || !out.Redis.OK {
+			status = http.StatusServiceUnavailable
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(out)
+	})
+
 	// IP rate-limit applies to everything routed through chi below.
 	r.Use(middleware.SlidingWindowRateLimit(rdb, middleware.IPKeyFn, 200, time.Minute))
 
@@ -333,6 +379,7 @@ func main() {
 	root := http.NewServeMux()
 	root.Handle("/health", healthOK)
 	root.Handle("/livez", healthOK)
+	root.Handle("/readyz", readyz)
 	// JWKS at the conventional well-known path so third-party validators
 	// (gateways, edge functions, RLS policies) can discover keys without
 	// configuration. Mounted on outer mux to skip per-IP rate limiting —

@@ -4,7 +4,7 @@ import React, { useState, useCallback, useRef, useEffect, Fragment } from 'react
 import { useSession } from 'next-auth/react'
 import dynamic from 'next/dynamic'
 import { interviews, problems, sandbox, type InterviewSession, type TranscriptEntry, type Problem } from '@/lib/api'
-import { fetchSSE } from '@/lib/sse'
+import { fetchSSE, SSEConnectError, SSEDropError } from '@/lib/sse'
 import VerdictCard from '@/components/interview/VerdictCard'
 import SandboxOutput from '@/components/sandbox/SandboxOutput'
 import Scratchpad from '@/components/interview/Scratchpad'
@@ -325,12 +325,22 @@ export default function InterviewPage({ params }: Props) {
         // Named events: phase_change fires when the interviewer's
         // advance_phase tool call succeeds server-side, or when the
         // server-side keyword fallback detects an explicit advance request.
+        // error fires for token-cap exhaustion, busy session, upstream
+        // Claude failures — surface to the user instead of silently
+        // committing an empty assistant message.
         (name, data) => {
           if (name === 'phase_change') {
             try {
               const payload = JSON.parse(data) as { to: string; reason?: string }
               setPhaseOverride(payload.to)
             } catch { /* malformed event — ignore */ }
+          } else if (name === 'error') {
+            acc = '' // suppress empty assistant entry commit in onDone
+            setStreamText('')
+            setIsStreaming(false)
+            setSendError(`Interviewer: ${data}`)
+            tts.cancel()
+            controller.abort()
           }
         },
       )
@@ -344,9 +354,19 @@ export default function InterviewPage({ params }: Props) {
         transcript: (prev.transcript || []).filter(t => t !== userEntry),
       } : prev)
       setMessage(userMsg) // restore input so user can retry
-      setSendError('Send failed — please try again.')
+      // Distinguish error classes so the banner gives an actionable message
+      // instead of a generic "Send failed". Mid-stream drops are NOT
+      // auto-retried — the server-side turn may have partially committed.
+      if (err instanceof SSEDropError) {
+        setSendError('Connection lost mid-response. Your message was sent — wait a moment, then retry.')
+      } else if (err instanceof SSEConnectError) {
+        setSendError(`Could not reach the interviewer: ${err.message}`)
+      } else {
+        setSendError('Send failed — please try again.')
+      }
       setIsStreaming(false)
       setStreamText('')
+      tts.cancel()
     }
   }, [session, interview, isStreaming, tts, problem])
 
@@ -895,38 +915,44 @@ export default function InterviewPage({ params }: Props) {
 
             <div className="flex-1" />
 
-            {/* Voice status indicators */}
-            {listening && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--red)] border border-[var(--red-border)] bg-[var(--red-dim)] px-2.5 py-1 rounded-sm">
-                <span className="w-1.5 h-1.5 rounded-full bg-[var(--red)] animate-pulse" />
-                Recording
-              </span>
-            )}
-            {speaking && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--blue)] border border-[var(--blue-border)] bg-[var(--blue-dim)] px-2.5 py-1 rounded-sm">
-                <span className="w-1.5 h-1.5 rounded-full bg-[var(--blue)] animate-pulse" />
-                Speaking
-              </span>
-            )}
+            {/* Unified voice state pill: one element that shows the actual
+                current state instead of stacking Recording + Speaking + Voice
+                on as three separate pills. The toggle action lives on the
+                button itself; live state (listening/speaking) overrides the
+                idle label so the user always sees what's happening NOW.
 
-            {/* Voice mode toggle — when ON, mic auto-engages between turns */}
-            {sr.state !== 'unsupported' && (
-              <button
-                onClick={() => setVoiceMode(v => !v)}
-                className={`inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 border rounded-sm transition-colors ${
-                  voiceMode
-                    ? 'border-[var(--brand-border)] text-[var(--brand)] bg-[var(--brand-soft)]'
-                    : 'border-[var(--border)] text-[var(--text-3)] hover:text-[var(--text)]'
-                }`}
-                aria-pressed={voiceMode}
-                title={voiceMode
-                  ? 'Voice mode on — mic auto-engages between Jordan\'s turns'
-                  : 'Voice mode off — click the mic to talk'}
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${voiceMode ? 'bg-[var(--brand)] animate-pulse' : 'bg-[var(--text-3)]'}`} />
-                Voice {voiceMode ? 'on' : 'off'}
-              </button>
-            )}
+                State precedence (most informative first):
+                  listening → "Listening" red
+                  speaking  → "Speaking"  blue
+                  voiceMode → "Voice on"  brand
+                  default   → "Voice"     muted */}
+            {sr.state !== 'unsupported' && (() => {
+              const voiceState = listening
+                ? { label: 'Listening', dot: 'bg-[var(--red)] animate-pulse',
+                    cls: 'border-[var(--red-border)] text-[var(--red)] bg-[var(--red-dim)]' }
+                : speaking
+                ? { label: 'Speaking', dot: 'bg-[var(--blue)] animate-pulse',
+                    cls: 'border-[var(--blue-border)] text-[var(--blue)] bg-[var(--blue-dim)]' }
+                : voiceMode
+                ? { label: 'Voice on', dot: 'bg-[var(--brand)] animate-pulse',
+                    cls: 'border-[var(--brand-border)] text-[var(--brand)] bg-[var(--brand-soft)]' }
+                : { label: 'Voice', dot: 'bg-[var(--text-3)]',
+                    cls: 'border-[var(--border)] text-[var(--text-3)] hover:text-[var(--text)]' }
+              return (
+                <button
+                  onClick={() => setVoiceMode(v => !v)}
+                  className={`inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 border rounded-sm transition-colors tabular-nums ${voiceState.cls}`}
+                  aria-pressed={voiceMode}
+                  aria-label={`Voice mode: ${voiceState.label}. Click to ${voiceMode ? 'turn off' : 'turn on'}`}
+                  title={voiceMode
+                    ? 'Voice mode on — mic auto-engages between turns. Click to disable.'
+                    : 'Voice mode off — click to enable hands-free interview'}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${voiceState.dot}`} />
+                  {voiceState.label}
+                </button>
+              )
+            })()}
 
             {/* Mode toggle */}
             <div role="group" aria-label="Training mode" className="hidden md:inline-flex items-center border border-[var(--border)] rounded-sm overflow-hidden bg-[var(--surface-1)]">

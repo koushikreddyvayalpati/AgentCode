@@ -77,20 +77,35 @@ export async function fetchSSE(
   signal?: AbortSignal,
   onEvent?: (name: string, data: string) => void,
 ): Promise<void> {
-  const res = await fetch(`${API_URL}${path}`, {
-    method: body ? 'POST' : 'GET',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      'Accept': 'text/event-stream',
-    },
-    body: body ? JSON.stringify(body) : undefined,
-    credentials: 'include',
-    signal,
-  })
+  let res: Response
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: 'include',
+      signal,
+    })
+  } catch (err) {
+    // Connection refused / DNS failure / offline before headers arrive.
+    // Distinguish from mid-stream drops so callers can show a precise message.
+    if ((err as Error)?.name === 'AbortError') throw err
+    throw new SSEConnectError('Could not reach the server. Check your connection.')
+  }
 
   if (!res.ok || !res.body) {
-    throw new Error(`SSE connection failed: ${res.status}`)
+    // Try to surface the structured error body if the backend sent one.
+    let detail = `HTTP ${res.status}`
+    try {
+      const txt = await res.text()
+      const parsed = JSON.parse(txt)
+      if (parsed?.error) detail = parsed.error
+    } catch { /* non-JSON body — keep status-based message */ }
+    throw new SSEConnectError(detail)
   }
 
   const reader = res.body.getReader()
@@ -100,6 +115,19 @@ export async function fetchSSE(
   // Named-event tracking — hoisted OUTSIDE the read loop so an `event:`
   // line and its paired `data:` line can survive chunk boundaries.
   let pendingEvent: string | null = null
+
+  // Track whether we ever received a `done` event OR an error event from
+  // the server. If the stream closes without either, we treat it as a
+  // mid-stream drop (network blip, server restart, proxy timeout) and
+  // raise a distinct error so the UI can show "connection lost" instead
+  // of silently committing whatever partial content arrived.
+  //
+  // NOTE: We intentionally do NOT auto-reconnect. The interview backend
+  // has already committed the user message and may have streamed partial
+  // output — resending would double-bill Claude and duplicate the turn.
+  // Graceful degradation = surface the drop and let the user retry.
+  let receivedTerminator = false
+  let chunkCount = 0
 
   try {
     while (true) {
@@ -114,13 +142,20 @@ export async function fetchSSE(
       for (const line of lines) {
         if (line.startsWith('event: ')) {
           const name = line.slice(7).trim()
-          if (name === 'done') { onDone?.(); return }
+          if (name === 'done') {
+            receivedTerminator = true
+            onDone?.()
+            return
+          }
+          // `error` is also a terminator — server won't send more after it.
+          if (name === 'error') receivedTerminator = true
           pendingEvent = name
           continue
         }
         if (line.startsWith('data: ')) {
           const data = line.slice(6)
           if (data === 'done' || data === '[DONE]') {
+            receivedTerminator = true
             onDone?.()
             return
           }
@@ -128,13 +163,38 @@ export async function fetchSSE(
             onEvent?.(pendingEvent, data)
             pendingEvent = null
           } else {
+            chunkCount++
             onChunk(data)
           }
         }
       }
     }
+    // Stream closed cleanly without a terminator — treat as a drop if we
+    // were mid-response. Empty stream (no chunks AT ALL) might just be a
+    // successful POST with no body to return; let those finish as onDone.
+    if (!receivedTerminator && chunkCount > 0) {
+      throw new SSEDropError('Connection lost mid-response — please retry.')
+    }
     onDone?.()
   } finally {
     reader.cancel().catch(() => {})
   }
+}
+
+/**
+ * Thrown when the SSE connection couldn't be established (DNS, TCP, HTTP error
+ * before/at headers). Caller can show a "couldn't reach server" message.
+ */
+export class SSEConnectError extends Error {
+  constructor(msg: string) { super(msg); this.name = 'SSEConnectError' }
+}
+
+/**
+ * Thrown when the connection drops AFTER the server began streaming. Distinct
+ * from SSEConnectError because the server-side state has likely already
+ * committed (e.g. interview turn persisted to DB) — retrying the request would
+ * double-execute the operation.
+ */
+export class SSEDropError extends Error {
+  constructor(msg: string) { super(msg); this.name = 'SSEDropError' }
 }
