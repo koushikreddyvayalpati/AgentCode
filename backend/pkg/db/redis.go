@@ -25,8 +25,20 @@ func NewRedis(cfg *config.Config) (*redis.Client, error) {
 	//   are refreshed proactively rather than failing mid-request — eliminates the
 	//   HELLO churn (constant TLS re-handshakes) that bloats command counts.
 	// PoolTimeout: fail fast if all pool slots are in use — better than blocking forever.
-	opts.PoolSize = 20
-	opts.MinIdleConns = 5
+	// Pool sizing — tuned per environment.
+	// Dev (Upstash free tier, 500k commands/day limit):
+	//   PoolSize=5, MinIdleConns=1 — each idle conn fires HELLO+CLIENT+PING every
+	//   25s; 5 conns × ~3 cmds × 3,456 reconnects/day = ~52k commands wasted on
+	//   keepalives alone. Drop to 1 idle conn = ~10k/day.
+	// Production (co-located Upstash, no free-tier limit):
+	//   PoolSize=20, MinIdleConns=5 — maximise throughput, RTT is ~2-5ms.
+	if cfg.Env == "production" {
+		opts.PoolSize = 20
+		opts.MinIdleConns = 5
+	} else {
+		opts.PoolSize = 5
+		opts.MinIdleConns = 1
+	}
 	opts.ConnMaxIdleTime = 25 * time.Second
 	opts.PoolTimeout = 2 * time.Second
 

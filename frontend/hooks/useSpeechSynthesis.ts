@@ -4,163 +4,144 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 export type TTSState = 'idle' | 'speaking' | 'unsupported'
 
+// Clause-level boundaries (comma/semicolon/colon as well as sentence ends).
+// Chirp 3 HD has ~500ms first-audio latency, so waiting for a full sentence
+// makes streamed responses feel laggy. Splitting on clause boundaries means
+// audio starts as soon as the first comma arrives — close to real-time feel.
+const SENTENCE_RE = /[^.!?…,;:\n]+[.!?…,;:\n]+/g
+
+// Minimum chars before we'll send a fragment to TTS — avoids firing one
+// API call for "Hi," then another for "I" then another for ", let's...".
+// Below this threshold we keep buffering even past a clause boundary.
+const MIN_CHUNK_CHARS = 8
+
+async function fetchAudio(text: string): Promise<AudioBuffer | null> {
+  try {
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+    if (!res.ok) return null
+    const mp3 = await res.arrayBuffer()
+    const ctx = new AudioContext()
+    return await ctx.decodeAudioData(mp3)
+  } catch {
+    return null
+  }
+}
+
 /**
- * Wrapper around the browser SpeechSynthesis API.
- * - Picks the best available English voice (prefers natural Google/macOS voices)
- * - Chunks long text by sentence so prosody is more natural
- * - Cancels any in-progress speech before starting new one
- * - No audio ever leaves the browser
+ * Google Cloud TTS (Chirp 3 HD) drop-in replacement for browser SpeechSynthesis.
+ *
+ * Public API is identical to the old hook:
+ *   speak(text)        — speak a complete string
+ *   speakChunk(chunk)  — feed streaming tokens; sentences are spoken as they form
+ *   flushSpeak()       — drain any trailing buffered text at end of stream
+ *   cancel()           — stop immediately
+ *   state              — 'idle' | 'speaking' | 'unsupported'
  */
 export function useSpeechSynthesis() {
   const [state, setState] = useState<TTSState>('idle')
-  const voiceRef = useRef<SpeechSynthesisVoice | null>(null)
-  const activeRef = useRef(false)
-  // Streaming buffer for speakChunk(): tokens arrive incrementally and we
-  // emit complete sentences as soon as they form. This is the difference
-  // between "wait 8s then hear the whole thing" and "hear it like a person
-  // actually talking to you."
+
+  // Serial playback queue — AudioBuffers decoded ahead of time, played one-by-one
+  const queueRef = useRef<AudioBuffer[]>([])
+  const playingRef = useRef(false)
+  const cancelledRef = useRef(false)
+  const audioCtxRef = useRef<AudioContext | null>(null)
+  const sourceRef = useRef<AudioBufferSourceNode | null>(null)
+
+  // Streaming sentence accumulator
   const streamBufRef = useRef('')
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      setState('unsupported')
+  // Lazy AudioContext (must be created after a user gesture)
+  const getCtx = useCallback((): AudioContext => {
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      audioCtxRef.current = new AudioContext()
+    }
+    return audioCtxRef.current
+  }, [])
+
+  const playNext = useCallback(() => {
+    if (cancelledRef.current || queueRef.current.length === 0) {
+      if (!cancelledRef.current) setState('idle')
+      playingRef.current = false
       return
     }
 
-    const pickVoice = () => {
-      const voices = window.speechSynthesis.getVoices()
-      const preferred = [
-        'Google US English',
-        'Microsoft Aria Online (Natural) - English (United States)',
-        'Samantha',   // macOS
-        'Alex',       // macOS legacy
-        'Karen',      // macOS Australian
-      ]
-      voiceRef.current =
-        voices.find(v => preferred.includes(v.name)) ??
-        voices.find(v => v.lang.startsWith('en') && !v.localService) ??  // online voices first
-        voices.find(v => v.lang.startsWith('en')) ??
-        voices[0] ??
-        null
+    playingRef.current = true
+    setState('speaking')
+    const buf = queueRef.current.shift()!
+    const ctx = getCtx()
+    const src = ctx.createBufferSource()
+    src.buffer = buf
+    src.connect(ctx.destination)
+    sourceRef.current = src
+    src.onended = () => {
+      if (!cancelledRef.current) playNext()
     }
+    src.start()
+  }, [getCtx])
 
-    pickVoice()
-    // Voices load asynchronously in Chrome
-    window.speechSynthesis.addEventListener('voiceschanged', pickVoice)
-    return () => window.speechSynthesis.removeEventListener('voiceschanged', pickVoice)
-  }, [])
+  // Enqueue one sentence: fetch audio then push to queue and start playing
+  // if nothing is playing yet.
+  const enqueue = useCallback(async (text: string) => {
+    const t = text.trim()
+    if (!t) return
+    const buf = await fetchAudio(t)
+    if (!buf || cancelledRef.current) return
+    queueRef.current.push(buf)
+    if (!playingRef.current) playNext()
+  }, [playNext])
 
   const speak = useCallback((text: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
-    window.speechSynthesis.cancel()
-    activeRef.current = true
+    cancelledRef.current = false
+    queueRef.current = []
+    sourceRef.current?.stop()
 
-    // Split into sentences for natural pauses; fallback to full text
     const sentences = text.match(/[^.!?…]+[.!?…]+|[^.!?…]+$/g) ?? [text]
-    const filtered  = sentences.map(s => s.trim()).filter(Boolean)
-    if (!filtered.length) return
+    sentences.forEach(s => enqueue(s))
+  }, [enqueue])
 
-    filtered.forEach((sentence, idx) => {
-      const utt = new SpeechSynthesisUtterance(sentence)
-      if (voiceRef.current) utt.voice = voiceRef.current
-      utt.rate   = 0.92   // slightly slower than default — clearer for technical content
-      utt.pitch  = 1.0
-      utt.volume = 1.0
-
-      if (idx === 0) {
-        utt.onstart = () => { if (activeRef.current) setState('speaking') }
-      }
-      if (idx === filtered.length - 1) {
-        utt.onend = () => { activeRef.current = false; setState('idle') }
-      }
-      utt.onerror = () => { activeRef.current = false; setState('idle') }
-
-      window.speechSynthesis.speak(utt)
-    })
-  }, [])
-
-  // speakChunk — feed incoming stream chunks. As soon as a sentence
-  // terminator arrives (. ! ? …), the completed sentence is queued for
-  // speech. Remaining partial text stays in the buffer for the next chunk.
-  // Call flushSpeak() at end-of-stream to speak any trailing partial.
-  //
-  // Backpressure: if the SpeechSynthesis queue grows beyond MAX_QUEUE,
-  // we drop the new sentences. Without this, fast responses or rapid
-  // user retries can stack 10+ utterances and the audio plays over itself
-  // for minutes after the conversation has moved on.
   const speakChunk = useCallback((chunk: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
     streamBufRef.current += chunk
-    const re = /[^.!?…\n]+[.!?…\n]+/g
     const out: string[] = []
     let m: RegExpExecArray | null
     let lastEnd = 0
-    while ((m = re.exec(streamBufRef.current)) !== null) {
+    SENTENCE_RE.lastIndex = 0
+    while ((m = SENTENCE_RE.exec(streamBufRef.current)) !== null) {
+      // Skip fragments that are too short — wait for more text
+      if (m[0].trim().length < MIN_CHUNK_CHARS) continue
       out.push(m[0])
       lastEnd = m.index + m[0].length
     }
     if (out.length === 0) return
     streamBufRef.current = streamBufRef.current.slice(lastEnd)
+    cancelledRef.current = false
+    out.forEach(s => enqueue(s))
+  }, [enqueue])
 
-    // Backpressure check: SpeechSynthesis has no length API but `pending`
-    // approximates "queue has items waiting." If we're already speaking
-    // AND another utterance is pending, this is a new response colliding
-    // with an old one — cancel the old queue and start fresh.
-    if (window.speechSynthesis.speaking && window.speechSynthesis.pending) {
-      window.speechSynthesis.cancel()
-    }
-
-    activeRef.current = true
-    for (const sentence of out) {
-      const txt = sentence.trim()
-      if (!txt) continue
-      const utt = new SpeechSynthesisUtterance(txt)
-      if (voiceRef.current) utt.voice = voiceRef.current
-      utt.rate = 0.95
-      utt.pitch = 1.0
-      utt.onstart = () => { if (activeRef.current) setState('speaking') }
-      utt.onerror = () => { activeRef.current = false; setState('idle') }
-      window.speechSynthesis.speak(utt)
-    }
-  }, [])
-
-  // flushSpeak — speak any trailing buffered text (no terminator). Call at
-  // end of stream. Also fires the 'idle' transition when the queue empties.
   const flushSpeak = useCallback(() => {
-    if (typeof window === 'undefined') return
     const trailing = streamBufRef.current.trim()
     streamBufRef.current = ''
-    if (trailing) {
-      const utt = new SpeechSynthesisUtterance(trailing)
-      if (voiceRef.current) utt.voice = voiceRef.current
-      utt.rate = 0.95
-      utt.onend = () => { activeRef.current = false; setState('idle') }
-      utt.onerror = () => { activeRef.current = false; setState('idle') }
-      window.speechSynthesis.speak(utt)
-    } else {
-      // No trailing — poll until the speech queue drains, then mark idle.
-      const tick = () => {
-        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-          setTimeout(tick, 200)
-        } else {
-          activeRef.current = false
-          setState('idle')
-        }
-      }
-      tick()
-    }
-  }, [])
+    if (trailing) enqueue(trailing)
+  }, [enqueue])
 
   const cancel = useCallback(() => {
-    if (typeof window === 'undefined') return
-    activeRef.current = false
+    cancelledRef.current = true
+    playingRef.current = false
+    queueRef.current = []
     streamBufRef.current = ''
-    window.speechSynthesis.cancel()
+    try { sourceRef.current?.stop() } catch { /* already stopped */ }
     setState('idle')
   }, [])
 
-  // Cancel on unmount
-  useEffect(() => () => { window.speechSynthesis?.cancel() }, [])
+  // Cleanup on unmount
+  useEffect(() => () => {
+    cancelledRef.current = true
+    try { sourceRef.current?.stop() } catch { /* ok */ }
+    audioCtxRef.current?.close()
+  }, [])
 
   return { state, speak, speakChunk, flushSpeak, cancel }
 }

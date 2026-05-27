@@ -122,11 +122,11 @@ func main() {
 		}
 		bootCancel()
 
-		// Tighter cadence (was 10 min). At MVP scale this is cheap (a single
-		// SQL function + Redis pipeline), and it makes the leaderboard feel
-		// real-time. When traffic grows, switch to event-driven (refresh
-		// after each submission) instead of polling.
-		ticker := time.NewTicker(60 * time.Second)
+		// 10-minute cadence. At MVP scale with few users, 60s was burning
+		// ~7,200 Redis commands/day (ZADD + HSET + EXPIRE per user per tick)
+		// against the Upstash 500k/day free limit for zero gain.
+		// Switch to event-driven (after each submission) when traffic justifies it.
+		ticker := time.NewTicker(10 * time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
