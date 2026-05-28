@@ -6,6 +6,8 @@ import dynamic from 'next/dynamic'
 import { interviews, problems, sandbox, type InterviewSession, type TranscriptEntry, type Problem } from '@/lib/api'
 import { fetchSSE, SSEConnectError, SSEDropError } from '@/lib/sse'
 import VerdictCard from '@/components/interview/VerdictCard'
+import InterviewAvatar from '@/components/interview/InterviewAvatar'
+import UserCameraTile from '@/components/interview/UserCameraTile'
 import SandboxOutput from '@/components/sandbox/SandboxOutput'
 import Scratchpad from '@/components/interview/Scratchpad'
 import { useSpeechRecognition } from '@/hooks/useSpeechRecognition'
@@ -133,7 +135,7 @@ function useReadingTimer(active: boolean) {
 
 // ── Main page ────────────────────────────────────────────────────────────────
 export default function InterviewPage({ params }: Props) {
-  const { data: session }             = useSession()
+  const { data: session, update: refreshSession } = useSession()
   const [interview, setInterview]     = useState<InterviewSession | null>(null)
   const [problem,   setProblem]       = useState<Problem | null>(null)
   // stage: idle → loading problem → reading → starting session → active
@@ -289,18 +291,39 @@ export default function InterviewPage({ params }: Props) {
     const controller = new AbortController()
     sendAbortRef.current = controller
 
+    // Force a session refresh BEFORE the SSE call. NextAuth's JWT callback
+    // refreshes the backend access_token if it's near expiry, but that
+    // callback only fires on a session read — and the interview page only
+    // reads the session once at mount. After 15 min (JWT TTL) the token
+    // held in React state is stale and the backend returns 401, which
+    // surfaces as "invalid or expired token" mid-interview.
+    // `refreshSession()` (NextAuth `update()`) triggers the callback and
+    // returns a session with a fresh token, so each turn ships with a valid
+    // JWT. Falls back to the existing token if the refresh request fails.
+    let token = session.accessToken
+    try {
+      const refreshed = await refreshSession()
+      if (refreshed?.accessToken) token = refreshed.accessToken
+    } catch { /* keep existing token; backend will surface 401 if truly dead */ }
+
     let acc = ''
     try {
       await fetchSSE(
         `/api/v1/interviews/${interview.id}/respond`,
-        session.accessToken,
+        token,
         (chunk) => {
-          acc += chunk
+          // Defence-in-depth against em dashes in the interviewer's voice.
+          // The system prompt forbids them, but Claude occasionally slips
+          // one in; strip here so neither the rendered text nor the TTS
+          // hears a stray "—". Replace with a period+space so prosody and
+          // sentence-boundary chunking in the TTS hook still segment right.
+          const cleaned = chunk.replace(/[–—]\s*/g, '. ')
+          acc += cleaned
           setStreamText(acc)
           // Real-time speech: feed each chunk to TTS as it arrives. The hook
           // buffers until a sentence terminator, then speaks. User starts
           // hearing the answer ~1s after stream begins, not 8s later.
-          tts.speakChunk(chunk)
+          tts.speakChunk(cleaned)
         },
         () => {
           const aiEntry = { role: 'interviewer' as const, content: acc, ts: new Date().toISOString() }
@@ -358,11 +381,11 @@ export default function InterviewPage({ params }: Props) {
       // instead of a generic "Send failed". Mid-stream drops are NOT
       // auto-retried — the server-side turn may have partially committed.
       if (err instanceof SSEDropError) {
-        setSendError('Connection lost mid-response. Your message was sent — wait a moment, then retry.')
+        setSendError('Connection lost mid-response. Your message was sent. Wait a moment, then retry.')
       } else if (err instanceof SSEConnectError) {
         setSendError(`Could not reach the interviewer: ${err.message}`)
       } else {
-        setSendError('Send failed — please try again.')
+        setSendError('Send failed. Please try again.')
       }
       setIsStreaming(false)
       setStreamText('')
@@ -381,7 +404,7 @@ export default function InterviewPage({ params }: Props) {
     // Pass isNudge=true so the backend tags this transcript turn and biases
     // the interviewer prompt into mentor-mode for this single response.
     sendWithText(
-      "I'm a bit stuck — could you give me a small nudge in the right direction, without giving away the answer?",
+      "I'm a bit stuck. Could you give me a small nudge in the right direction, without giving away the answer?",
       true,
     )
   }, [trainingMode, isStreaming, sendWithText])
@@ -396,6 +419,22 @@ export default function InterviewPage({ params }: Props) {
   // whenever Claude isn't speaking. Toggle in top bar lets user disable
   // it (e.g. open-plan office) and fall back to manual click-to-talk.
   const [voiceMode, setVoiceMode] = useState(true)
+
+  // Camera-mode: user-only self-view tile. Default OFF — must be explicit
+  // opt-in. Stream is local-only (see UserCameraTile PRIVACY CONTRACT).
+  // Preference persisted across sessions so users who like the feeling
+  // don't have to re-enable every time.
+  const [cameraMode, setCameraMode] = useState(false)
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('agentcode:camera-on') === '1') setCameraMode(true)
+    } catch { /* private browsing */ }
+  }, [])
+  const toggleCameraMode = useCallback((next: boolean) => {
+    setCameraMode(next)
+    try { localStorage.setItem('agentcode:camera-on', next ? '1' : '0') }
+    catch { /* private browsing */ }
+  }, [])
 
   // Hydrate phaseOverride from the server-persisted current_phase on load.
   // Prevents browser refresh from "rewinding" the interview to the
@@ -746,7 +785,7 @@ export default function InterviewPage({ params }: Props) {
             <div className="text-xs text-[var(--text-3)] min-w-0">
               {readingDone
                 ? <span className="text-[var(--text-2)]">Take your time. The clock starts when you begin.</span>
-                : <>Suggested reading: <span className="font-mono tabular-nums text-[var(--text)]">{Math.ceil((READING_SOFT_SECS - readingElapsed) / 60)}m</span> remaining — you can begin anytime.</>}
+                : <>Suggested reading: <span className="font-mono tabular-nums text-[var(--text)]">{Math.ceil((READING_SOFT_SECS - readingElapsed) / 60)}m</span> remaining. You can begin anytime.</>}
             </div>
             <button
               onClick={beginInterview}
@@ -807,7 +846,7 @@ export default function InterviewPage({ params }: Props) {
     : isClarification
     ? `Ask clarifying question (${clarQsLeft} left)…`
     : isFirstTurn
-    ? 'Walk me through your approach — structure, trade-offs, implementation…'
+    ? 'Walk me through your approach: structure, trade-offs, implementation…'
     : 'Continue your answer…'
 
   return (
@@ -882,9 +921,9 @@ export default function InterviewPage({ params }: Props) {
 
         {/* ── Top bar — session control ── */}
         <div className="shrink-0 border-b border-[var(--border)] bg-[var(--surface-1)]">
-          <div className="flex items-center gap-4 px-5 py-3">
+          <div className="flex items-center gap-3 px-4 py-2 min-w-0">
             {/* Phase pipeline with labels on hover */}
-            <div className="flex items-center gap-2" role="progressbar" aria-valuenow={timer.phaseIndex + 1} aria-valuemin={1} aria-valuemax={PHASES.length}>
+            <div className="flex items-center gap-2 shrink-0" role="progressbar" aria-valuenow={timer.phaseIndex + 1} aria-valuemin={1} aria-valuemax={PHASES.length}>
               {PHASES.map((p, i) => {
                 const isCurrent = i === timer.phaseIndex
                 const isDone    = i < timer.phaseIndex
@@ -906,14 +945,14 @@ export default function InterviewPage({ params }: Props) {
               })}
             </div>
 
-            <div className="flex items-baseline gap-2">
+            <div className="flex items-baseline gap-2 shrink-0 whitespace-nowrap">
               <span className="text-sm font-semibold text-[var(--text)]">{timer.phase.label}</span>
               <span className="text-xs text-[var(--text-3)]">
                 · Q{userTurns + (isStreaming ? 1 : 0)}{timer.phase.id === 'clarification' ? ' of ~3' : ''}
               </span>
             </div>
 
-            <div className="flex-1" />
+            <div className="flex-1 min-w-0" />
 
             {/* Unified voice state pill: one element that shows the actual
                 current state instead of stacking Recording + Speaking + Voice
@@ -941,12 +980,12 @@ export default function InterviewPage({ params }: Props) {
               return (
                 <button
                   onClick={() => setVoiceMode(v => !v)}
-                  className={`inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 border rounded-sm transition-colors tabular-nums ${voiceState.cls}`}
+                  className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 border rounded-md transition-colors tabular-nums shrink-0 whitespace-nowrap ${voiceState.cls}`}
                   aria-pressed={voiceMode}
                   aria-label={`Voice mode: ${voiceState.label}. Click to ${voiceMode ? 'turn off' : 'turn on'}`}
                   title={voiceMode
-                    ? 'Voice mode on — mic auto-engages between turns. Click to disable.'
-                    : 'Voice mode off — click to enable hands-free interview'}
+                    ? 'Voice mode on. Mic auto-engages between turns. Click to disable.'
+                    : 'Voice mode off. Click to enable hands-free interview.'}
                 >
                   <span className={`w-1.5 h-1.5 rounded-full ${voiceState.dot}`} />
                   {voiceState.label}
@@ -954,19 +993,40 @@ export default function InterviewPage({ params }: Props) {
               )
             })()}
 
+            {/* Camera toggle — opt-in self-view, presence-only. Sits beside
+                the Voice pill because they're the two "interview reality"
+                affordances; users mentally group them. */}
+            <button
+              onClick={() => toggleCameraMode(!cameraMode)}
+              className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 border rounded-md transition-colors shrink-0 whitespace-nowrap ${
+                cameraMode
+                  ? 'border-[var(--brand-border)] text-[var(--brand)] bg-[var(--brand-soft)]'
+                  : 'border-[var(--border)] text-[var(--text-3)] hover:text-[var(--text)]'
+              }`}
+              aria-pressed={cameraMode}
+              title={cameraMode
+                ? 'Camera on. Local self-view only, never recorded. Click to turn off.'
+                : 'Turn on your camera for a real-interview feel. Local-only. We never record or upload.'}
+            >
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+                <path d="M2 4a1.5 1.5 0 011.5-1.5h6A1.5 1.5 0 0111 4v1.382l2.553-1.276A1 1 0 0115 5v6a1 1 0 01-1.447.894L11 10.618V12a1.5 1.5 0 01-1.5 1.5h-6A1.5 1.5 0 012 12V4z" />
+              </svg>
+              {cameraMode ? 'Camera on' : 'Camera'}
+            </button>
+
             {/* Mode toggle */}
-            <div role="group" aria-label="Training mode" className="hidden md:inline-flex items-center border border-[var(--border)] rounded-sm overflow-hidden bg-[var(--surface-1)]">
+            <div role="group" aria-label="Training mode" className="hidden md:inline-flex items-center border border-[var(--border)] rounded-md overflow-hidden bg-[var(--surface-1)] shrink-0">
               {(['interview', 'practice'] as const).map(m => (
                 <button
                   key={m}
                   onClick={() => setTrainingMode(m)}
-                  className={`text-xs font-medium px-3 py-1.5 capitalize transition-colors ${
+                  className={`text-xs font-medium px-2.5 py-1 capitalize transition-colors whitespace-nowrap ${
                     trainingMode === m
                       ? 'bg-[var(--brand)] text-[var(--brand-fg)]'
                       : 'text-[var(--text-3)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
                   }`}
                   aria-pressed={trainingMode === m}
-                  title={m === 'interview' ? 'Real-stakes mode — no hints, full grading' : 'Practice mode — nudges allowed (recorded on verdict)'}
+                  title={m === 'interview' ? 'Real-stakes mode. No hints, full grading.' : 'Practice mode. Nudges allowed and recorded on verdict.'}
                 >
                   {m}
                 </button>
@@ -974,7 +1034,7 @@ export default function InterviewPage({ params }: Props) {
             </div>
 
             {/* Timer block — clear hierarchy: small phase, bold total */}
-            <div className="flex items-baseline gap-1.5 px-3 py-1 border border-[var(--border)] rounded-sm bg-[var(--surface-2)]">
+            <div className="flex items-baseline gap-1.5 px-2.5 py-1 border border-[var(--border)] rounded-md bg-[var(--surface-2)] shrink-0 whitespace-nowrap">
               <span className={`text-xs tabular-nums ${timer.isPhaseEnding ? 'text-[var(--yellow)] font-semibold' : 'text-[var(--text-3)]'}`}>
                 {formatTime(timer.phaseRemaining)}
               </span>
@@ -986,7 +1046,7 @@ export default function InterviewPage({ params }: Props) {
 
             <button
               onClick={() => setConfirmEndOpen(true)}
-              className="text-xs font-medium px-3 py-1.5 border border-[var(--red-border)] text-[var(--red)] hover:bg-[var(--red-dim)] rounded-sm transition-colors shrink-0"
+              className="text-xs font-medium px-2.5 py-1 border border-[var(--red-border)] text-[var(--red)] hover:bg-[var(--red-dim)] rounded-md transition-colors shrink-0"
               aria-label="End interview"
             >
               End
@@ -1001,7 +1061,7 @@ export default function InterviewPage({ params }: Props) {
                 {timer.phase.label} ending in {formatTime(timer.phaseRemaining)}
               </span>
               {timer.phaseIndex < PHASES.length - 1 && (
-                <span className="text-xs text-[var(--yellow)] opacity-80">— {PHASES[timer.phaseIndex + 1].label} next</span>
+                <span className="text-xs text-[var(--yellow)] opacity-80">· {PHASES[timer.phaseIndex + 1].label} next</span>
               )}
             </div>
           )}
@@ -1016,32 +1076,21 @@ export default function InterviewPage({ params }: Props) {
           {/* Conversation header — persona identity + coverage tracker */}
           <div className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-5 py-3 flex items-center gap-4 flex-wrap">
             <div className="flex items-center gap-3">
-              <div className="relative">
-                {/* Avatar with breathing ring when speaking — makes the
-                    interviewer feel present, not just a static card. */}
-                <div
-                  className={`w-10 h-10 rounded-full bg-[var(--text)] text-[var(--surface)] flex items-center justify-center text-sm font-semibold transition-all ${
-                    speaking ? 'ring-4 ring-[var(--brand-soft)] scale-105' : ''
-                  }`}
-                  style={speaking ? { animation: 'pulse 1.4s ease-in-out infinite' } : undefined}
-                >
-                  {persona.name[0]}
-                </div>
-                <span
-                  className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[var(--surface)] ${
-                    speaking ? 'bg-[var(--brand)] animate-pulse' :
-                    listening ? 'bg-[var(--red)] animate-pulse' :
-                    isStreaming ? 'bg-[var(--yellow)]' :
-                    'bg-[var(--green)]'
-                  }`}
-                  title={
-                    speaking ? 'Speaking' :
-                    listening ? 'Listening' :
-                    isStreaming ? 'Thinking' :
-                    'Online'
-                  }
-                />
-              </div>
+              {/* Reactive presence indicator. Drives a real-time amplitude
+                  visualization from the TTS audio buffer when speaking, so
+                  the avatar pulses to the actual prosody Chirp 3 HD is
+                  producing — not a fake 1.4s CSS sine wave. */}
+              <InterviewAvatar
+                name={persona.name}
+                state={
+                  speaking     ? 'speaking'  :
+                  listening    ? 'listening' :
+                  isStreaming  ? 'thinking'  :
+                                 'idle'
+                }
+                getAmplitude={tts.getAmplitude}
+                size={64}
+              />
               <div className="flex flex-col">
                 <span className="text-sm font-semibold text-[var(--text)] leading-tight">{persona.name}</span>
                 <span className="text-xs text-[var(--text-3)] leading-tight">
@@ -1051,6 +1100,18 @@ export default function InterviewPage({ params }: Props) {
                    <>{persona.co} · Senior AI Engineer</>}
                 </span>
               </div>
+
+              {/* Self-view tile sits inline beside Jordan, mirroring a
+                  real video-call layout (interviewer + you side-by-side).
+                  Only rendered during the active interview so we don't
+                  hold the camera open on verdict / completion screens. */}
+              {stage === 'active' && !interview?.completed && (
+                <UserCameraTile
+                  enabled={cameraMode}
+                  onToggle={toggleCameraMode}
+                  inline
+                />
+              )}
             </div>
 
             {isClarification && (
@@ -1119,6 +1180,13 @@ export default function InterviewPage({ params }: Props) {
                     break
                   }
                 }
+              }
+              // Strip em / en dashes from legacy interviewer messages.
+              // The prompt forbids them now, but transcripts generated
+              // before that change still have them. Period-space keeps
+              // the cadence and reading rhythm correct.
+              if (entry.role === 'interviewer') {
+                content = content.replace(/[–—]\s*/g, '. ')
               }
               return <MessageRow key={i} entry={{ ...entry, content }} personaName={persona.name} personaCo={persona.co} />
             })}
@@ -1347,7 +1415,7 @@ export default function InterviewPage({ params }: Props) {
 
             {/* Output panel — code mode only */}
             {editorMode === 'code' && (sbxRunning || sbxOutput || sbxError) && (
-              <div className="flex-[2] min-h-0 border-t border-[#21262d] overflow-y-auto">
+              <div className="flex-[2] min-h-0 border-t border-[var(--border)] overflow-y-auto">
                 <SandboxOutput
                   output={sbxOutput}
                   error={sbxError}

@@ -115,8 +115,12 @@ export default function PyodideRunner({ code, problemId: _problemId }: PyodideRu
 
     const start = Date.now()
 
+    // Hoisted so the catch block can recover partial stdout. Assigned inside
+    // try so a load failure is still caught.
+    let pyodide: Awaited<ReturnType<typeof getPyodide>> | undefined
+
     try {
-      const pyodide = await getPyodide()
+      pyodide = await getPyodide()
       hasRun.current = true
       setPyodideLoading(false)
 
@@ -129,32 +133,43 @@ _stderr_capture = io.StringIO()
 sys.stdout = _stdout_capture
 sys.stderr = _stderr_capture
 `
-      const captureRead = `
+      // Read stdout + stderr as two separate Python string expressions.
+      // Returning a tuple from runPythonAsync gives a PyProxy that JS can't
+      // destructure cleanly without an explicit .toJs() call — three string
+      // returns is simpler and Pyodide auto-converts each to a JS string.
+      const restoreStreams = `
 sys.stdout = sys.__stdout__
 sys.stderr = sys.__stderr__
-(_stdout_capture.getvalue(), _stderr_capture.getvalue())
 `
+      const readStdout = '_stdout_capture.getvalue()'
+      const readStderr = '_stderr_capture.getvalue()'
 
       await pyodide.runPythonAsync(MOCK_TOOLS + captureSetup)
       await pyodide.runPythonAsync(code)
-      const result = await pyodide.runPythonAsync(captureRead)
+      const stdout = String(await pyodide.runPythonAsync(readStdout) ?? '')
+      const stderr = String(await pyodide.runPythonAsync(readStderr) ?? '')
+      await pyodide.runPythonAsync(restoreStreams)
 
       const elapsed = Date.now() - start
       setDurationMs(elapsed)
 
-      // result is a Python tuple [stdout, stderr]
-      if (Array.isArray(result)) {
-        const [stdout, stderr] = result as [string, string]
-        if (stdout) setOutput(stdout)
-        if (stderr) setError(stderr)
-        if (!stdout && !stderr) setOutput('(no output)')
-      } else {
-        setOutput(String(result ?? '(no output)'))
-      }
+      if (stdout) setOutput(stdout)
+      if (stderr) setError(stderr)
+      if (!stdout && !stderr) setOutput('(no output)')
     } catch (err) {
       const elapsed = Date.now() - start
       setDurationMs(elapsed)
       setPyodideLoading(false)
+      // Recover any stdout the user's code emitted BEFORE it threw — useful
+      // for debugging. Failure here is non-fatal; we still surface the
+      // original error.
+      if (pyodide) {
+        try {
+          const partial = String(await pyodide.runPythonAsync('_stdout_capture.getvalue()') ?? '')
+          if (partial) setOutput(partial)
+          await pyodide.runPythonAsync('sys.stdout = sys.__stdout__; sys.stderr = sys.__stderr__')
+        } catch { /* streams already restored or capture never set — ignore */ }
+      }
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setIsRunning(false)
@@ -197,7 +212,6 @@ sys.stderr = sys.__stderr__
       {!isRunning && !output && !error && (
         <div className="px-4 py-2.5 text-xs text-[var(--text-3)] bg-[var(--surface-1)]">
           Write code above, then click Run to execute in your browser.
-          Pro: real Python in an E2B microVM.
         </div>
       )}
     </div>

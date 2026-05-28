@@ -81,11 +81,13 @@ export default function BillingPage() {
       <div className="max-w-2xl mx-auto px-6 py-16">
 
         <div className="mb-10">
-          <Link href="/pricing" className="text-[10px] text-[#aaa] hover:text-black">← pricing</Link>
-          <h1 className="text-xl font-bold text-black mt-4 mb-1">
+          <Link href="/pricing" className="text-xs text-[var(--text-3)] hover:text-[var(--text)] transition-colors">
+            ← pricing
+          </Link>
+          <h1 className="text-2xl font-bold tracking-tight text-[var(--text)] mt-4 mb-1">
             {isPro ? 'Manage subscription' : 'Upgrade to Pro'}
           </h1>
-          <p className="text-[#888] text-xs">
+          <p className="text-[var(--text-3)] text-sm">
             {isPro
               ? 'You have an active Pro subscription.'
               : 'Unlock the full platform. Cancel any time.'}
@@ -93,55 +95,65 @@ export default function BillingPage() {
         </div>
 
         {isPro ? (
-          <div className="border border-[#e4e4e4] p-8 text-center">
-            <div className="text-sm font-semibold text-black mb-2">Pro Active</div>
-            <p className="text-xs text-[#888] mb-6">
+          <div className="border border-[var(--border)] rounded-lg bg-[var(--surface-1)] p-8 text-center" style={{ boxShadow: 'var(--shadow-sm)' }}>
+            <div className="inline-flex items-center gap-2 mb-3 px-2.5 py-0.5 rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand)] text-[10px] font-medium uppercase tracking-wider">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--brand)]" /> Pro active
+            </div>
+            <p className="text-sm text-[var(--text-2)] mb-6 max-w-sm mx-auto">
               Manage your subscription, update payment info, or cancel from the billing portal.
             </p>
             <button
               onClick={handlePortal}
               disabled={loading}
-              className="text-xs border border-black text-black px-6 py-2.5 hover:bg-black hover:text-white transition-colors disabled:opacity-50"
+              className="text-xs font-medium border border-[var(--border-2)] text-[var(--text)] hover:bg-[var(--text)] hover:text-[var(--surface)] px-6 py-2.5 rounded-md transition-colors disabled:opacity-50"
             >
-              {loading ? 'Opening...' : 'Manage billing →'}
+              {loading ? 'Opening…' : 'Manage billing →'}
             </button>
           </div>
         ) : (
           <>
             {/* Plan selector */}
-            <div className="grid grid-cols-2 gap-3 mb-8">
-              {PLANS.map(plan => (
-                <button
-                  key={plan.id}
-                  onClick={() => setSelectedPlan(plan.id)}
-                  className={`text-left p-5 border transition-all ${
-                    selectedPlan === plan.id
-                      ? 'border-black bg-black text-white'
-                      : 'border-[#e4e4e4] text-[#333] hover:border-[#888]'
-                  }`}
-                >
-                  <div className="text-[10px] mb-2 opacity-60">{plan.label}</div>
-                  <div className="text-xl font-bold">
-                    {plan.price}
-                    <span className="text-xs font-normal opacity-60 ml-1">{plan.period}</span>
-                  </div>
-                  <div className="text-[10px] mt-1 opacity-60">{plan.note}</div>
-                  {plan.highlight && selectedPlan !== plan.id && (
-                    <div className="text-[9px] mt-2 text-[#16a34a]">best value</div>
-                  )}
-                </button>
-              ))}
+            <div className="grid grid-cols-2 gap-3 mb-6">
+              {PLANS.map(plan => {
+                const active = selectedPlan === plan.id
+                return (
+                  <button
+                    key={plan.id}
+                    onClick={() => setSelectedPlan(plan.id)}
+                    aria-pressed={active}
+                    className={`text-left p-5 border rounded-lg transition-all ${
+                      active
+                        ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--text)] ring-2 ring-[var(--brand)] ring-offset-2 ring-offset-[var(--surface)]'
+                        : 'border-[var(--border)] bg-[var(--surface-1)] text-[var(--text-2)] hover:border-[var(--border-2)] hover:bg-[var(--surface-2)]'
+                    }`}
+                  >
+                    <div className={`text-[10px] uppercase tracking-widest mb-2 font-medium ${active ? 'text-[var(--brand)]' : 'text-[var(--text-3)]'}`}>{plan.label}</div>
+                    <div className="text-2xl font-bold tabular-nums">
+                      {plan.price}
+                      <span className="text-xs font-normal text-[var(--text-3)] ml-1">{plan.period}</span>
+                    </div>
+                    <div className="text-[11px] mt-1 text-[var(--text-3)]">{plan.note}</div>
+                    {plan.highlight && (
+                      <div className={`text-[10px] mt-2 font-medium ${active ? 'text-[var(--brand)]' : 'text-[var(--green)]'}`}>
+                        best value
+                      </div>
+                    )}
+                  </button>
+                )
+              })}
             </div>
 
             {/* Features */}
-            <div className="border border-[#f0f0f0] p-5 mb-6">
-              <div className="text-[10px] text-[#aaa] uppercase tracking-widest mb-3">
+            <div className="border border-[var(--border)] rounded-lg bg-[var(--surface-1)] p-5 mb-6">
+              <div className="text-[10px] text-[var(--text-3)] uppercase tracking-widest mb-3 font-medium">
                 Everything in Pro
               </div>
               <ul className="space-y-2">
                 {PRO_FEATURES.map(f => (
-                  <li key={f} className="flex items-start gap-2 text-xs text-[#444]">
-                    <span className="text-[#16a34a] flex-shrink-0 mt-0.5 text-[10px]">✓</span>
+                  <li key={f} className="flex items-start gap-2 text-sm text-[var(--text-2)]">
+                    <svg className="w-4 h-4 flex-shrink-0 mt-0.5 text-[var(--green)]" viewBox="0 0 20 20" fill="currentColor" aria-hidden>
+                      <path fillRule="evenodd" d="M16.704 5.29a1 1 0 010 1.42l-7.5 7.5a1 1 0 01-1.42 0l-3.5-3.5a1 1 0 011.42-1.42L8.5 12.08l6.79-6.79a1 1 0 011.414 0z" clipRule="evenodd" />
+                    </svg>
                     {f}
                   </li>
                 ))}
@@ -149,7 +161,7 @@ export default function BillingPage() {
             </div>
 
             {error && (
-              <div className="mb-4 px-4 py-3 bg-[#fff1f2] border border-[#fca5a5] text-xs text-[#dc2626]">
+              <div className="mb-4 px-4 py-3 rounded-md bg-[var(--red-dim)] border border-[var(--red-border)] text-xs text-[var(--red)]">
                 {error}
               </div>
             )}
@@ -157,7 +169,7 @@ export default function BillingPage() {
             {!session ? (
               <Link
                 href="/login"
-                className="block text-center text-xs bg-black text-white px-6 py-3 hover:bg-[#222] transition-colors"
+                className="block text-center text-sm font-medium bg-[var(--brand)] text-[var(--brand-fg)] px-6 py-3 rounded-md hover:bg-[var(--brand-hover)] transition-colors"
               >
                 Sign in to upgrade →
               </Link>
@@ -165,13 +177,13 @@ export default function BillingPage() {
               <button
                 onClick={handleUpgrade}
                 disabled={loading}
-                className="w-full text-xs bg-black text-white px-6 py-3 hover:bg-[#222] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className="w-full text-sm font-medium bg-[var(--brand)] text-[var(--brand-fg)] px-6 py-3 rounded-md hover:bg-[var(--brand-hover)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {loading ? 'Redirecting to Stripe...' : `Upgrade — ${selectedPlan === 'annual' ? '$99/year' : '$19/month'} →`}
+                {loading ? 'Redirecting to Stripe…' : `Upgrade — ${selectedPlan === 'annual' ? '$99/year' : '$19/month'} →`}
               </button>
             )}
 
-            <p className="text-center text-[10px] text-[#aaa] mt-4">
+            <p className="text-center text-[11px] text-[var(--text-3)] mt-4">
               Secured by Stripe · Cancel any time · No questions asked
             </p>
           </>
