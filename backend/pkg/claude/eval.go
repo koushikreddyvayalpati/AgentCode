@@ -192,8 +192,12 @@ func (c *Client) Evaluate(ctx context.Context, input EvalInput) (*EvalResult, er
 
 	logUsage("eval.submission", msg.Usage)
 	result.Usage = msg.Usage
-	result.TokensUsed = int(msg.Usage.InputTokens) + int(msg.Usage.OutputTokens) +
-		int(msg.Usage.CacheReadInputTokens) + int(msg.Usage.CacheCreationInputTokens)
+	result.TokensUsed = weightedTokens(
+		int(msg.Usage.InputTokens),
+		int(msg.Usage.OutputTokens),
+		int(msg.Usage.CacheReadInputTokens),
+		int(msg.Usage.CacheCreationInputTokens),
+	)
 
 	return &result, nil
 }

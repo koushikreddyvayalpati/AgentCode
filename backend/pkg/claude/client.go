@@ -59,6 +59,35 @@ func (c *Client) RecordUserTokens(ctx context.Context, userID string, tokens int
 	c.tokenCap.Record(ctx, userID, tokens)
 }
 
+// weightedTokens returns a cost-equivalent token count that reflects what
+// Anthropic actually bills, so the daily/monthly cap tracks dollars rather
+// than raw token throughput. Without this, a heavily-cached interview spends
+// 90% of its tokens on cache_read (billed at 10% of input price) but still
+// counts at 100% toward the cap — exhausting a Pro user in 2-3 turns despite
+// burning only ~$0.10 of actual API cost.
+//
+// Multipliers per current Sonnet 4.x pricing (input = $3/MTok baseline):
+//   input        100% — $3/MTok
+//   output       500% — $15/MTok (5× input)
+//   cache_read    10% — $0.30/MTok (10% input — the cache hit discount)
+//   cache_write  200% — $6/MTok at 1h TTL, which is what cachedTextBlock()
+//                       uses everywhere in this codebase. The 5-min tier is
+//                       1.25×; if we ever expose a flag to downgrade TTL,
+//                       this weight needs to follow.
+//
+// Net effect on a typical 8K-cache-read turn: was counted as 8K raw, now
+// ~800 weighted — Pro users get ~10× more practical headroom without
+// changing the published cap value. Total weighted * $3/MTok always equals
+// the exact Anthropic charge for that call, by construction.
+//
+// Integer math: scale by 100, divide at the end. Round to nearest so a
+// single-token recording doesn't truncate to zero.
+func weightedTokens(input, output, cacheRead, cacheWrite int) int {
+	const denom = 100
+	weighted := input*100 + output*500 + cacheRead*10 + cacheWrite*200
+	return (weighted + denom/2) / denom
+}
+
 // ErrRateLimited is returned when Claude responds with HTTP 429.
 // The SDK already retries 429s automatically (3 attempts), so callers
 // only see this error after all retries are exhausted.
