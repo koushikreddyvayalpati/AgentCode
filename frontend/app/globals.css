@@ -21,7 +21,7 @@
     --surface-3:  #DDD8C8;   /* skeleton / muted                 */
 
     /* Borders — defined, warm-tinted */
-    --border:     #D4CFBE;
+    --border:     #E5E0D2;
     --border-2:   #7A7568;
 
     /* Text — near-black ink */
@@ -59,9 +59,9 @@
     --purple-border: #DDD6FE;
 
     /* ── Shadow — ink-tinted, premium falloff ───────────────────── */
-    --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .08);
-    --shadow:    0 2px 4px 0 rgb(10 9 8 / .12), 0 1px 2px 0 rgb(10 9 8 / .06);
-    --shadow-lg: 0 16px 24px -6px rgb(10 9 8 / .14), 0 6px 8px -3px rgb(10 9 8 / .06);
+    --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .05);
+    --shadow:    0 1px 3px 0 rgb(10 9 8 / .08), 0 1px 2px 0 rgb(10 9 8 / .04);
+    --shadow-lg: 0 12px 24px -6px rgb(10 9 8 / .10), 0 4px 8px -3px rgb(10 9 8 / .05);
 
     /* ── Radius scale ──────────────────────────────────────────
        Used as design tokens via Tailwind arbitrary values:
@@ -132,7 +132,7 @@
     --surface-1:  #FFFFFF;
     --surface-2:  #EDEAE0;
     --surface-3:  #DDD8C8;
-    --border:     #D4CFBE;
+    --border:     #E5E0D2;
     --border-2:   #7A7568;
     --text:       #0A0908;
     --text-2:     #3A3933;
@@ -144,9 +144,9 @@
     --yellow:        #A16207;  --yellow-dim:    #FEF3C7;  --yellow-border: #FDE68A;
     --blue:          #1E40AF;  --blue-dim:      #DBEAFE;  --blue-border:   #BFDBFE;
     --purple:        #6D28D9;  --purple-dim:    #EDE9FE;  --purple-border: #DDD6FE;
-    --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .08);
-    --shadow:    0 2px 4px 0 rgb(10 9 8 / .12), 0 1px 2px 0 rgb(10 9 8 / .06);
-    --shadow-lg: 0 16px 24px -6px rgb(10 9 8 / .14), 0 6px 8px -3px rgb(10 9 8 / .06);
+    --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .05);
+    --shadow:    0 1px 3px 0 rgb(10 9 8 / .08), 0 1px 2px 0 rgb(10 9 8 / .04);
+    --shadow-lg: 0 12px 24px -6px rgb(10 9 8 / .10), 0 4px 8px -3px rgb(10 9 8 / .05);
   }
 
   /* OS default — only fires when no data-theme is set yet (before JS loads) */
@@ -158,7 +158,7 @@
       --surface-1:  #FFFFFF;
       --surface-2:  #EDEAE0;
       --surface-3:  #DDD8C8;
-      --border:     #D4CFBE;
+      --border:     #E5E0D2;
       --border-2:   #7A7568;
       --text:       #0A0908;
       --text-2:     #3A3933;
@@ -170,9 +170,9 @@
       --yellow:        #A16207;  --yellow-dim:    #FEF3C7;  --yellow-border: #FDE68A;
       --blue:          #1E40AF;  --blue-dim:      #DBEAFE;  --blue-border:   #BFDBFE;
       --purple:        #6D28D9;  --purple-dim:    #EDE9FE;  --purple-border: #DDD6FE;
-      --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .08);
-      --shadow:    0 2px 4px 0 rgb(10 9 8 / .12), 0 1px 2px 0 rgb(10 9 8 / .06);
-      --shadow-lg: 0 16px 24px -6px rgb(10 9 8 / .14), 0 6px 8px -3px rgb(10 9 8 / .06);
+      --shadow-sm: 0 1px 2px 0 rgb(10 9 8 / .05);
+      --shadow:    0 1px 3px 0 rgb(10 9 8 / .08), 0 1px 2px 0 rgb(10 9 8 / .04);
+      --shadow-lg: 0 12px 24px -6px rgb(10 9 8 / .10), 0 4px 8px -3px rgb(10 9 8 / .05);
     }
   }
 
@@ -628,6 +628,36 @@
   .score-high { color: var(--green); }
   .score-mid  { color: var(--yellow); }
   .score-low  { color: var(--red); }
+
+  /* ─── InterviewAvatar keyframes ─────────────────────────────────
+     Used by components/interview/InterviewAvatar.tsx. Kept here (not
+     inline) so they're discoverable + the reduced-motion media query
+     above neutralises them in one place. */
+  @keyframes ia-breathe {
+    0%, 100% { transform: scale(1);    opacity: 0.55; }
+    50%      { transform: scale(1.06); opacity: 0.9;  }
+  }
+  @keyframes ia-pulse {
+    0%   { transform: scale(1);    opacity: 0.85; }
+    100% { transform: scale(1.35); opacity: 0;    }
+  }
+  @keyframes ia-bounce {
+    0%, 60%, 100% { transform: translateY(0);    opacity: 0.4; }
+    30%           { transform: translateY(-3px); opacity: 1;   }
+  }
+  /* Eye blink — fast vertical squash for ~120ms, mostly closed. Step-end
+     timing gives a snappy lid drop rather than an animated stretch. */
+  @keyframes ia-blink {
+    0%, 92%, 100% { transform: scaleY(1);    }
+    94%, 98%      { transform: scaleY(0.08); }
+  }
+  /* Head sway — a few-degree side-to-side tilt during idle, so the
+     interviewer doesn't look frozen. Centered via transform-origin on the
+     group element. */
+  @keyframes ia-sway {
+    0%, 100% { transform: rotate(-1.2deg) translateY(0); }
+    50%      { transform: rotate( 1.2deg) translateY(0); }
+  }
 
   /* ─── Hidden scrollbar (horizontal filter strips, chip rows) ────
      Cross-browser: WebKit/Blink hide the scrollbar element, Firefox uses

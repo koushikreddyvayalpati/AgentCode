@@ -51,15 +51,62 @@ export function useSpeechSynthesis() {
   const audioCtxRef = useRef<AudioContext | null>(null)
   const sourceRef = useRef<AudioBufferSourceNode | null>(null)
 
+  // Live amplitude tap — fed by an AnalyserNode that sits between every
+  // BufferSource and ctx.destination. The interview avatar reads this via
+  // getAmplitude() at 60fps to drive a real-time visualization. Zero added
+  // latency: AnalyserNode is a passive observer in the audio graph.
+  //
+  // Why a ref + getter instead of state: pushing 60 setState/sec would
+  // re-render every consumer. The avatar reads the ref inside its own RAF
+  // loop and only commits to React state when the value crosses thresholds.
+  const analyserRef = useRef<AnalyserNode | null>(null)
+  const amplitudeRef = useRef(0)
+  // Backed by a plain ArrayBuffer (not the default ArrayBufferLike) so the
+  // strict Web Audio overload of getByteTimeDomainData accepts it. Recreated
+  // when the AudioContext is (re)created to match analyser.frequencyBinCount.
+  const ampSampleBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null)
+
   // Streaming sentence accumulator
   const streamBufRef = useRef('')
 
-  // Lazy AudioContext (must be created after a user gesture)
+  // Lazy AudioContext (must be created after a user gesture). The analyser
+  // is created lazily alongside it; fftSize=256 gives 128 freq bins which is
+  // way more than we need for an amplitude indicator, but it's the smallest
+  // standard size and CPU cost is negligible.
   const getCtx = useCallback((): AudioContext => {
     if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
       audioCtxRef.current = new AudioContext()
+      const ctx = audioCtxRef.current
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 256
+      analyser.smoothingTimeConstant = 0.6 // smooth bouncy frames a bit
+      analyser.connect(ctx.destination)
+      analyserRef.current = analyser
+      ampSampleBufRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount))
     }
     return audioCtxRef.current
+  }, [])
+
+  /**
+   * Read the current normalized [0, 1] amplitude from the live TTS output.
+   * Returns 0 when nothing is playing. Cheap — single pass over a 128-byte
+   * buffer. Designed to be called inside a requestAnimationFrame loop.
+   */
+  const getAmplitude = useCallback((): number => {
+    const an = analyserRef.current
+    const buf = ampSampleBufRef.current
+    if (!an || !buf) return 0
+    an.getByteTimeDomainData(buf)
+    // RMS over the time-domain window. Each byte is 0–255 centered at 128
+    // (silence). Larger swings = louder audio. Map to [0, 1] roughly.
+    let sumSq = 0
+    for (let i = 0; i < buf.length; i++) {
+      const v = (buf[i] - 128) / 128
+      sumSq += v * v
+    }
+    const rms = Math.sqrt(sumSq / buf.length)
+    amplitudeRef.current = Math.min(1, rms * 2) // *2 because speech rarely peaks
+    return amplitudeRef.current
   }, [])
 
   const playNext = useCallback(() => {
@@ -75,7 +122,10 @@ export function useSpeechSynthesis() {
     const ctx = getCtx()
     const src = ctx.createBufferSource()
     src.buffer = buf
-    src.connect(ctx.destination)
+    // Route through the analyser so getAmplitude() sees the live waveform.
+    // analyser → destination is connected once at ctx creation, so chaining
+    // src → analyser is enough to make the audio audible AND observable.
+    src.connect(analyserRef.current ?? ctx.destination)
     sourceRef.current = src
     src.onended = () => {
       if (!cancelledRef.current) playNext()
@@ -143,5 +193,5 @@ export function useSpeechSynthesis() {
     audioCtxRef.current?.close()
   }, [])
 
-  return { state, speak, speakChunk, flushSpeak, cancel }
+  return { state, speak, speakChunk, flushSpeak, cancel, getAmplitude }
 }

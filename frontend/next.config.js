@@ -38,7 +38,12 @@ const nextConfig = {
           { key: 'X-Content-Type-Options',    value: 'nosniff' },
           { key: 'X-Frame-Options',           value: 'DENY' },
           { key: 'Referrer-Policy',           value: 'strict-origin-when-cross-origin' },
-          { key: 'Permissions-Policy',        value: 'camera=(), microphone=(self), geolocation=(), interest-cohort=()' },
+          // camera=(self): the interview self-view tile uses getUserMedia for
+          //   local presence (UserCameraTile). Stream is local-only; see the
+          //   PRIVACY CONTRACT comment in that component for the guarantees.
+          // microphone=(self): voice-mode speech recognition.
+          // geolocation / interest-cohort stay denied — we never use them.
+          { key: 'Permissions-Policy',        value: 'camera=(self), microphone=(self), geolocation=(), interest-cohort=()' },
         ],
       },
     ]
