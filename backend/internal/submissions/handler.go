@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/agentcode/backend/internal/auth"
+	"github.com/agentcode/backend/pkg/cache"
 	"github.com/agentcode/backend/pkg/respond"
 	"github.com/redis/go-redis/v9"
 )
@@ -17,10 +18,11 @@ import (
 type Handler struct {
 	svc *Service
 	rdb *redis.Client
+	bus *ResultBus
 }
 
-func NewHandler(svc *Service, rdb *redis.Client) *Handler {
-	return &Handler{svc: svc, rdb: rdb}
+func NewHandler(svc *Service, rdb *redis.Client, bus *ResultBus) *Handler {
+	return &Handler{svc: svc, rdb: rdb, bus: bus}
 }
 
 type submitRequest struct {
@@ -94,13 +96,13 @@ func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Bust the submission history cache so the new pending entry appears immediately.
-	go func() {
-		pattern := "cache:submissions:" + claims.UserID + ":*"
-		if keys, err := h.rdb.Keys(r.Context(), pattern).Result(); err == nil && len(keys) > 0 {
-			h.rdb.Del(r.Context(), keys...)
-		}
-	}()
+	// Bust the submission history cache so the new pending entry appears
+	// immediately. Single O(1) INCR, done synchronously — the previous
+	// goroutine used r.Context() after the handler returned (always cancelled,
+	// so it silently never ran) and a KEYS scan (blocks Redis at scale).
+	if err := cache.BumpUserSubmissionsVersion(r.Context(), h.rdb, claims.UserID); err != nil {
+		slog.Warn("submission history cache bump failed", "user_id", claims.UserID, "err", err)
+	}
 
 	respond.JSON(w, http.StatusCreated, body)
 }
@@ -167,13 +169,15 @@ func (h *Handler) Events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Subscribe BEFORE re-reading status to close the race window.
-	// Use request context so the subscription is torn down on client disconnect.
-	pubsub := h.rdb.Subscribe(r.Context(), "submission:"+id)
-	defer pubsub.Close()
+	// Register with the shared result bus BEFORE re-reading status to close
+	// the race window. One pod-wide PSUBSCRIBE serves every SSE client, so
+	// this is an in-process map insert — no per-client Redis connection, no
+	// SUBSCRIBE round-trip.
+	resultCh, cancelWait := h.bus.Wait(id)
+	defer cancelWait()
 
-	// Re-read after Subscribe in case the worker finished between the first
-	// GetByID and Subscribe calls.
+	// Re-read after registering in case the worker finished between the first
+	// GetByID and the registration.
 	if refreshed, refErr := h.svc.GetByID(r.Context(), id, claims.UserID); refErr == nil && isTerminal(refreshed.Status) {
 		writeSubmissionFrame(w, flusher, refreshed)
 		writeDoneFrame(w, flusher)
@@ -191,8 +195,6 @@ func (h *Handler) Events(w http.ResponseWriter, r *http.Request) {
 	// Previously 60s was shorter than a single Claude call, causing phantom timeouts.
 	timeout := time.After(5 * time.Minute)
 
-	msgCh := pubsub.Channel()
-
 	for {
 		select {
 		case <-r.Context().Done():
@@ -206,10 +208,15 @@ func (h *Handler) Events(w http.ResponseWriter, r *http.Request) {
 			// closing idle connections, and let clients detect dead sockets.
 			fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
-		case _, open := <-msgCh:
-			if !open {
+			// Poll fallback: Redis pub/sub is fire-and-forget, so a publish
+			// during a reconnect window is lost. Re-checking here converts
+			// that into ≤10s extra latency instead of a 5-minute hang.
+			if refreshed, refErr := h.svc.GetByID(r.Context(), id, claims.UserID); refErr == nil && isTerminal(refreshed.Status) {
+				writeSubmissionFrame(w, flusher, refreshed)
+				writeDoneFrame(w, flusher)
 				return
 			}
+		case <-resultCh:
 			finalSub, fetchErr := h.svc.GetByID(r.Context(), id, claims.UserID)
 			if fetchErr != nil {
 				fmt.Fprintf(w, "event: error\ndata: fetch failed\n\n")

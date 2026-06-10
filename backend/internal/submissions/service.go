@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/agentcode/backend/pkg/cache"
 	"github.com/agentcode/backend/pkg/claude"
 	"github.com/agentcode/backend/pkg/quota"
 	"github.com/redis/go-redis/v9"
@@ -225,13 +226,13 @@ func (s *Service) ProcessEvalJob(ctx context.Context, job EvalJob) error {
 
 	// Invalidate cached leaderboard pages so the next /api/v1/leaderboard
 	// read returns the user's fresh total_score immediately. global_rank
-	// still lags up to 60s (rank cron interval), but the score itself is
-	// visible right away — which is what the user expects after submitting.
-	// Cheap: one SCAN + DEL via Redis pipeline.
-	if keys, err := s.rdb.Keys(ctx, "cache:leaderboard:*").Result(); err == nil && len(keys) > 0 {
-		if err := s.rdb.Del(ctx, keys...).Err(); err != nil {
-			slog.Warn("leaderboard cache invalidation failed", "err", err)
-		}
+	// still lags up to one rank-cron tick, but the score itself is visible
+	// right away — which is what the user expects after submitting.
+	// O(1) version bump; orphaned pages age out via their own TTL. The
+	// previous KEYS scan blocked Redis for the whole keyspace sweep — at
+	// production keyspace sizes that stalls every other command in flight.
+	if err := cache.BumpLeaderboardVersion(ctx, s.rdb); err != nil {
+		slog.Warn("leaderboard cache invalidation failed", "err", err)
 	}
 
 	// Invalidate this user's per-problem stats cache so the freshly-solved

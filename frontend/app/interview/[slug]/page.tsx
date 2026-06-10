@@ -184,7 +184,24 @@ export default function InterviewPage({ params }: Props) {
   const [sendError, setSendError] = useState<string | null>(null)
   // Aborts in-flight SSE on unmount to prevent setState-after-unmount warnings.
   const sendAbortRef = useRef<AbortController | null>(null)
-  useEffect(() => () => { sendAbortRef.current?.abort() }, [])
+
+  // rAF-batched stream rendering. SSE chunks can arrive far faster than the
+  // display refreshes; setting state per chunk re-renders this whole page per
+  // chunk. Accumulate into a ref and flush at most once per animation frame —
+  // caps transcript re-renders at the frame rate regardless of chunk rate.
+  // (Same pattern as ProblemDetail's feedback stream.)
+  const streamAccRef = useRef('')
+  const streamRafRef = useRef<number | null>(null)
+  const cancelStreamFlush = useCallback(() => {
+    if (streamRafRef.current != null) {
+      cancelAnimationFrame(streamRafRef.current)
+      streamRafRef.current = null
+    }
+  }, [])
+  useEffect(() => () => {
+    sendAbortRef.current?.abort()
+    if (streamRafRef.current != null) cancelAnimationFrame(streamRafRef.current)
+  }, [])
 
   const handleRun = useCallback(async () => {
     if (!session?.accessToken || !codeValue.trim() || sbxRunning) return
@@ -213,8 +230,11 @@ export default function InterviewPage({ params }: Props) {
   }, [session, codeValue, codeLang, sbxRunning])
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [interview?.transcript, streamText])
+    // Instant scroll while streaming: smooth-scroll animations queue per
+    // update and fight each other at frame rate, lagging behind the text.
+    // Smooth only for discrete events (a full message landing).
+    chatEndRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' })
+  }, [interview?.transcript, streamText, isStreaming])
 
   const tts = useSpeechSynthesis()
 
@@ -319,7 +339,15 @@ export default function InterviewPage({ params }: Props) {
           // sentence-boundary chunking in the TTS hook still segment right.
           const cleaned = chunk.replace(/[–—]\s*/g, '. ')
           acc += cleaned
-          setStreamText(acc)
+          // Display flush is rAF-batched (≤1 re-render per frame). TTS gets
+          // every chunk immediately — sentence buffering needs real cadence.
+          streamAccRef.current = acc
+          if (streamRafRef.current == null) {
+            streamRafRef.current = requestAnimationFrame(() => {
+              streamRafRef.current = null
+              setStreamText(streamAccRef.current)
+            })
+          }
           // Real-time speech: feed each chunk to TTS as it arrives. The hook
           // buffers until a sentence terminator, then speaks. User starts
           // hearing the answer ~1s after stream begins, not 8s later.
@@ -331,6 +359,7 @@ export default function InterviewPage({ params }: Props) {
             ...prev,
             transcript: [...(prev.transcript || []), aiEntry],
           } : prev)
+          cancelStreamFlush()
           setStreamText('')
           setIsStreaming(false)
           // Speak any trailing partial sentence; the hook handles state→idle
@@ -359,6 +388,8 @@ export default function InterviewPage({ params }: Props) {
             } catch { /* malformed event — ignore */ }
           } else if (name === 'error') {
             acc = '' // suppress empty assistant entry commit in onDone
+            streamAccRef.current = ''
+            cancelStreamFlush()
             setStreamText('')
             setIsStreaming(false)
             setSendError(`Interviewer: ${data}`)
@@ -388,10 +419,11 @@ export default function InterviewPage({ params }: Props) {
         setSendError('Send failed. Please try again.')
       }
       setIsStreaming(false)
+      cancelStreamFlush()
       setStreamText('')
       tts.cancel()
     }
-  }, [session, interview, isStreaming, tts, problem])
+  }, [session, interview, isStreaming, tts, problem, refreshSession, cancelStreamFlush])
 
   // requestNudge — UNIQUE: stuck-mode hint, available only in 'practice' mode.
   // Sends a hint-request as a normal turn so the interviewer reads it as such.
@@ -1161,35 +1193,11 @@ export default function InterviewPage({ params }: Props) {
               </div>
             )}
 
-            {(interview.transcript || []).map((entry: TranscriptEntry, i: number) => {
-              // Legacy sessions have the full problem description injected into the
-              // first interviewer message. Since the left panel already shows it,
-              // trim that content so only the closing question is shown.
-              let content = entry.content
-              if (i === 0 && entry.role === 'interviewer') {
-                const cutMarkers = [
-                  '\n\nSCENARIO\n', '\n\nProblem:', 'SCENARIO\n', '## Scenario',
-                  '\n\nA fintech', '\n\nYou are', '\n\nThe system',
-                ]
-                for (const marker of cutMarkers) {
-                  const idx = content.indexOf(marker)
-                  if (idx !== -1) {
-                    // Keep only the last paragraph (the actual first question)
-                    const lastPara = content.split('\n\n').filter(Boolean).pop() ?? content
-                    content = lastPara
-                    break
-                  }
-                }
-              }
-              // Strip em / en dashes from legacy interviewer messages.
-              // The prompt forbids them now, but transcripts generated
-              // before that change still have them. Period-space keeps
-              // the cadence and reading rhythm correct.
-              if (entry.role === 'interviewer') {
-                content = content.replace(/[–—]\s*/g, '. ')
-              }
-              return <MessageRow key={i} entry={{ ...entry, content }} personaName={persona.name} personaCo={persona.co} />
-            })}
+            {(interview.transcript || []).map((entry: TranscriptEntry, i: number) => (
+              // Raw entry passed straight through (stable identity) so the memo
+              // holds; content cleanup happens once inside MessageRow.
+              <MessageRow key={i} entry={entry} isFirst={i === 0} personaName={persona.name} />
+            ))}
 
             {/* Streaming response */}
             {(isStreaming || streamText) && (
@@ -1516,11 +1524,42 @@ function InterviewerAvatar({ name, isSpeaking }: { name: string; isSpeaking?: bo
   )
 }
 
-function MessageRow({ entry, personaName, personaCo }: {
+// Memoised: transcript entries are append-only (stable object identity), so
+// once rendered, a message never re-renders — even while a new response
+// streams in at up to 60 state updates/second. Without memo, every SSE chunk
+// re-ran MarkdownText's regex parsing for the ENTIRE transcript (40+ turns ×
+// 200 chunks per response = tens of thousands of redundant parses per turn).
+const MessageRow = React.memo(function MessageRow({ entry, isFirst, personaName }: {
   entry: TranscriptEntry
+  isFirst: boolean
   personaName: string
-  personaCo: string
 }) {
+  // Legacy-content cleanup lives INSIDE the memoised component so it runs once
+  // per message, not once per message per parent render.
+  const content = React.useMemo(() => {
+    let c = entry.content
+    if (entry.role !== 'interviewer') return c
+    // Legacy sessions have the full problem description injected into the
+    // first interviewer message. Since the left panel already shows it,
+    // trim that content so only the closing question is shown.
+    if (isFirst) {
+      const cutMarkers = [
+        '\n\nSCENARIO\n', '\n\nProblem:', 'SCENARIO\n', '## Scenario',
+        '\n\nA fintech', '\n\nYou are', '\n\nThe system',
+      ]
+      for (const marker of cutMarkers) {
+        if (c.indexOf(marker) !== -1) {
+          // Keep only the last paragraph (the actual first question)
+          c = c.split('\n\n').filter(Boolean).pop() ?? c
+          break
+        }
+      }
+    }
+    // Strip em / en dashes from legacy interviewer messages. The prompt
+    // forbids them now, but older transcripts still have them.
+    return c.replace(/[–—]\s*/g, '. ')
+  }, [entry, isFirst])
+
   if (entry.role === 'user') {
     return (
       <div className="flex items-start gap-3 flex-row-reverse">
@@ -1537,11 +1576,11 @@ function MessageRow({ entry, personaName, personaCo }: {
     <div className="flex items-start gap-3">
       <InterviewerAvatar name={personaName} />
       <div className="flex-1 text-sm leading-relaxed px-4 py-3 bg-[var(--surface-1)] text-[var(--text)] border border-[var(--border)] rounded-md rounded-tl-sm shadow-sm">
-        <MarkdownText text={entry.content} />
+        <MarkdownText text={content} />
       </div>
     </div>
   )
-}
+})
 
 function MicIcon() {
   return (

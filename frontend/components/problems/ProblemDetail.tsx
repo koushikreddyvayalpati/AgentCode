@@ -433,11 +433,19 @@ export default function ProblemDetail({ problem }: Props) {
         if (sseErr instanceof Error && sseErr.name === 'AbortError') return
         console.warn('SSE unavailable, falling back to poll:', sseErr)
         setEvalPhase('evaluating')
-        await pollSubmission(result.submission_id, session.accessToken, onChunk, onDone)
+        // Same abort signal as the SSE attempt — unmount/new-submission stops
+        // the fallback poll instead of letting it fetch every 2s for 5 minutes.
+        await pollSubmission(
+          result.submission_id, session.accessToken, onChunk, onDone,
+          undefined, undefined, sseAbortRef.current?.signal,
+        )
       } finally {
         clearTimeout(advancePhase)
       }
     } catch (err) {
+      // Intentional cancel (unmount / new submission) — a later submission owns
+      // the UI state now; writing an error here would clobber it.
+      if (err instanceof Error && err.name === 'AbortError') return
       inFlightIdRef.current = null
       const msg = err instanceof Error ? err.message : 'Submission failed — please try again'
       setSubmitError(msg)

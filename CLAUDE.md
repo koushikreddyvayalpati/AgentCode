@@ -396,7 +396,10 @@ result, err, _ := s.sfGroup.Do(slug, func() (any, error) {
 ```
 session:{token_hash}                    refresh token             TTL: 7d
 cache:problem:{slug}                    problem content cache     TTL: 1h
-cache:leaderboard:global:{n}:{offset}  paginated leaderboard     TTL: 5min
+cache:leaderboard:global:v{V}:{n}:{offset}  paginated leaderboard TTL: 5min
+cache:leaderboard:ver                   page-cache version counter (INCR = O(1) invalidation; never KEYS-scan)
+cache:submissions:{uid}:v{V}:...        submission history pages  TTL: 30s
+cache:submissions:ver:{uid}             per-user version counter  TTL: 7d
 cache:daily:{date}                      daily challenge           TTL: 24h
 rl:ip:{ip}                              IP rate limit counter     TTL: 1min
 rl:user:{user_id}                       user rate limit           TTL: 1min
@@ -424,8 +427,11 @@ Worker (separate binary, scales independently):
   6. PUBLISH submission:{id} {result JSON}
 
 Client SSE (GET /submissions/{id}/events):
-  1. Server subscribes to Redis channel submission:{id}
-  2. Blocks until result arrives
+  1. Handler registers with the pod-wide ResultBus (ONE PSUBSCRIBE submission:*
+     per pod — never one Redis pub/sub connection per SSE client)
+  2. Blocks until result arrives; heartbeat tick re-polls DB as fallback
+     (pub/sub is fire-and-forget — a publish lost during reconnect must not
+     strand the client until timeout)
   3. Writes SSE event → client renders score + feedback instantly
 ```
 

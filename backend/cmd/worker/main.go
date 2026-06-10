@@ -59,6 +59,21 @@ func main() {
 
 	submissionsRepo := submissions.NewRepository(pool)
 	submissionsQueue := submissions.NewQueue(rdb)
+
+	// Reliable-queue recovery: if a previous process with this worker ID died
+	// between BLMOVE and Ack/Retry, the jobs are still parked in the processing
+	// list. Requeue them before consuming, or those submissions stay "pending"
+	// forever. Non-fatal on error — the entries survive for the next attempt.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if recovered, err := submissionsQueue.DrainProcessing(drainCtx); err != nil {
+		slog.Error("draining processing list failed", "err", err, "recovered_before_error", recovered)
+	} else if recovered > 0 {
+		slog.Warn("requeued jobs orphaned by previous worker crash",
+			"count", recovered,
+			"worker_id", submissions.WorkerIDFromEnv(),
+		)
+	}
+	drainCancel()
 	// Worker doesn't need quota enforcement (eval is post-creation), but
 	// pass a real instance so the same code path works as in the API.
 	submissionsSvc := submissions.NewService(submissionsRepo, submissionsQueue, rdb, claudeClient, quota.NewLimiter(rdb))
@@ -197,6 +212,9 @@ func main() {
 				if depth, err := submissionsQueue.DeadLetterDepth(gctx); err == nil {
 					metrics.QueueDepth.WithLabelValues("dead_letter").Set(float64(depth))
 				}
+				if depth, err := submissionsQueue.ProcessingDepth(gctx); err == nil {
+					metrics.QueueDepth.WithLabelValues("processing").Set(float64(depth))
+				}
 				gcancel()
 			}
 		}
@@ -218,7 +236,7 @@ func main() {
 	// Semaphore still limits concurrency during normal operation.
 	sem := make(chan struct{}, concurrency)
 
-	slog.Info("worker started", "concurrency", concurrency)
+	slog.Info("worker started", "concurrency", concurrency, "worker_id", submissions.WorkerIDFromEnv())
 
 	for {
 		select {
@@ -230,19 +248,19 @@ func main() {
 		default:
 		}
 
-		// Dequeue uses context.Background() intentionally — BRPOP must not be
+		// Dequeue uses context.Background() intentionally — BLMOVE must not be
 		// cancelled by the shutdown context or we'd miss jobs dequeued just before
 		// the signal. Shutdown is handled via the select above.
 		//
-		// Block timeout = 30s. BRPOP returns instantly on push, so latency is
+		// Block timeout = 30s. BLMOVE returns instantly on push, so latency is
 		// unaffected; idle wakeups drop 6× vs. the old 5s value (Upstash bills
-		// every BRPOP wake as 1 command, ~17K/day → ~2.9K/day).
+		// every blocking-command wake as 1 command, ~17K/day → ~2.9K/day).
 		job, err := submissionsQueue.Dequeue(context.Background(), 30)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			// redis.Nil (5s timeout) or transient error — loop back
+			// redis.Nil (30s timeout) or transient error — loop back
 			continue
 		}
 
@@ -278,6 +296,14 @@ func main() {
 				evalCancel()
 
 				if processErr == nil {
+					// Result is committed — release the processing-list entry.
+					// If this LREM fails the job is re-run after the next
+					// restart: duplicate eval, never a lost one.
+					ackCtx, ackCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					if ackErr := submissionsQueue.Ack(ackCtx, j); ackErr != nil {
+						slog.Error("failed to ack processed job", "submission_id", j.SubmissionID, "err", ackErr)
+					}
+					ackCancel()
 					return
 				}
 
@@ -291,6 +317,9 @@ func main() {
 					backoff := time.Duration(attempt*5) * time.Second
 					select {
 					case <-ctx.Done():
+						// Deliberately no Ack: the job stays parked in the
+						// processing list and DrainProcessing redelivers it
+						// on the next boot.
 						return
 					case <-time.After(backoff):
 					}
@@ -303,8 +332,9 @@ func main() {
 					"err", processErr,
 				)
 				// Ship to dead-letter queue so operators can inspect / replay,
-				// rather than dropping the job silently. The DLQ uses the same
-				// hash-tagged Redis slot as the main queue.
+				// rather than dropping the job silently. Retry also clears the
+				// processing-list entry in the same transaction. The DLQ uses
+				// the same hash-tagged Redis slot as the main queue.
 				dlqCtx, dlqCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				if _, err := submissionsQueue.Retry(dlqCtx, *j, processErr); err != nil {
 					slog.Error("failed to write job to DLQ", "submission_id", j.SubmissionID, "err", err)

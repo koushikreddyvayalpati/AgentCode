@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agentcode/backend/pkg/cache"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -220,22 +221,29 @@ func (s *Service) GetCalendar(ctx context.Context, userID string) ([]CalendarDay
 //  2. Upstash Redis (30 s TTL)        — ~150 ms RTT from cloud
 //  3. Supabase PostgreSQL             — ~400 ms RTT from cloud, fills both caches
 func (s *Service) ListSubmissions(ctx context.Context, userID, statusFilter string, limit, offset int) (*SubmissionHistory, error) {
-	cacheKey := fmt.Sprintf("cache:submissions:%s:%s:%d:%d", userID, statusFilter, limit, offset)
+	// L1 key is version-less: InvalidateSubmissionHistory clears this pod's
+	// entries synchronously via deletePrefix; other pods age out within the
+	// 10s memTTL — the same staleness bound as before.
+	localKey := fmt.Sprintf("cache:submissions:%s:%s:%d:%d", userID, statusFilter, limit, offset)
 
 	// Tier 1: in-process memory cache — eliminates Upstash RTT on tab switches / rapid re-fetches
-	if b, ok := s.memSub.get(cacheKey); ok {
+	if b, ok := s.memSub.get(localKey); ok {
 		var h SubmissionHistory
 		if json.Unmarshal(b, &h) == nil {
 			return &h, nil
 		}
 	}
 
-	// Tier 2: Redis
+	// Tier 2: Redis. The key embeds a per-user version counter so invalidation
+	// is one O(1) INCR — orphaned pages expire via their 30s TTL. The version
+	// GET only happens on L1 miss.
+	ver := cache.UserSubmissionsVersion(ctx, s.rdb, userID)
+	cacheKey := fmt.Sprintf("cache:submissions:%s:v%s:%s:%d:%d", userID, ver, statusFilter, limit, offset)
 	if b, err := s.rdb.Get(ctx, cacheKey).Bytes(); err == nil {
 		var h SubmissionHistory
 		if json.Unmarshal(b, &h) == nil {
 			// Backfill in-process cache so the next request within 10s skips Redis too.
-			s.memSub.set(cacheKey, b, submissionMemTTL)
+			s.memSub.set(localKey, b, submissionMemTTL)
 			return &h, nil
 		}
 	}
@@ -247,7 +255,7 @@ func (s *Service) ListSubmissions(ctx context.Context, userID, statusFilter stri
 	}
 
 	if b, err := json.Marshal(h); err == nil {
-		s.memSub.set(cacheKey, b, submissionMemTTL)
+		s.memSub.set(localKey, b, submissionMemTTL)
 		if setErr := s.rdb.Set(ctx, cacheKey, b, 30*time.Second).Err(); setErr != nil {
 			slog.Warn("failed to cache submission history", "user_id", userID, "err", setErr)
 		}
@@ -262,13 +270,10 @@ func (s *Service) InvalidateSubmissionHistory(ctx context.Context, userID string
 	// Clear in-process cache immediately — synchronous, no network.
 	s.memSub.deletePrefix("cache:submissions:" + userID + ":")
 
-	// Clear Redis — best-effort, non-blocking.
-	pattern := "cache:submissions:" + userID + ":*"
-	keys, err := s.rdb.Keys(ctx, pattern).Result()
-	if err != nil || len(keys) == 0 {
-		return
-	}
-	if err := s.rdb.Del(ctx, keys...).Err(); err != nil {
+	// O(1) version bump orphans every Redis page for this user; orphans age
+	// out via their 30s TTL. (Previously a KEYS scan — O(keyspace), blocks
+	// Redis entirely while it runs.)
+	if err := cache.BumpUserSubmissionsVersion(ctx, s.rdb, userID); err != nil {
 		slog.Warn("failed to invalidate submission history cache", "user_id", userID, "err", err)
 	}
 }

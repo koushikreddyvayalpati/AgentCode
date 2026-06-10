@@ -136,7 +136,12 @@ func main() {
 	submissionsRepo := submissions.NewRepository(pool)
 	submissionsQueue := submissions.NewQueue(rdb)
 	submissionsSvc := submissions.NewService(submissionsRepo, submissionsQueue, rdb, claudeClient, quotaLimiter)
-	submissionsHandler := submissions.NewHandler(submissionsSvc, rdb)
+	// resultBus holds the pod's single PSUBSCRIBE for submission results.
+	// Every concurrent /events SSE client registers with it in-process instead
+	// of opening its own Redis pub/sub connection. Started below alongside the
+	// profile invalidation listener (shares listenerCtx for clean shutdown).
+	resultBus := submissions.NewResultBus(rdb)
+	submissionsHandler := submissions.NewHandler(submissionsSvc, rdb, resultBus)
 
 	// Wire up sandbox
 	e2bClient := sandbox.NewE2BClient(cfg)
@@ -174,6 +179,7 @@ func main() {
 	// listenerCtx is cancelled on SIGINT/SIGTERM so the goroutine exits cleanly.
 	listenerCtx, cancelListener := context.WithCancel(context.Background())
 	go usersSvc.StartInvalidationListener(listenerCtx)
+	go resultBus.Start(listenerCtx)
 
 	// Wire up billing
 	billingSvc := billing.NewService(pool)

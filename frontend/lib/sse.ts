@@ -14,6 +14,9 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080'
  * @param onDone     Called after onChunk — signals completion
  * @param intervalMs Poll interval (default 2 000 ms)
  * @param maxWaitMs  Give up after this many ms (default 5 min)
+ * @param signal     Abort to stop polling (unmount / navigation). Without it
+ *                   a backgrounded fallback poll keeps fetching every 2s for
+ *                   the full 5 minutes after the user has left the page.
  */
 export async function pollSubmission(
   id: string,
@@ -22,18 +25,42 @@ export async function pollSubmission(
   onDone?: () => void,
   intervalMs = 2_000,
   maxWaitMs  = 5 * 60 * 1_000,
+  signal?: AbortSignal,
 ): Promise<void> {
   const deadline = Date.now() + maxWaitMs
 
   while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, intervalMs))
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'))
+        return
+      }
+      const t = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, intervalMs)
+      const onAbort = () => {
+        clearTimeout(t)
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
 
     const res = await fetch(`${API_URL}/api/v1/submissions/${id}`, {
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       credentials: 'include',
+      signal,
     })
 
-    if (!res.ok) continue // transient error — keep polling
+    if (!res.ok) {
+      // 408/429 are transient throttles — keep polling. Any other 4xx is
+      // fatal (401 expired token, 404 bad id): polling for 5 more minutes
+      // cannot succeed and just hammers the API.
+      if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        throw new Error(`poll failed: HTTP ${res.status}`)
+      }
+      continue // 5xx / throttle — transient, keep polling
+    }
 
     const sub = await res.json()
     if (sub.status === 'pass' || sub.status === 'fail' || sub.status === 'error') {
@@ -112,6 +139,23 @@ export async function fetchSSE(
   const decoder = new TextDecoder()
   let buffer = ''
 
+  // Idle watchdog. The backend heartbeats every 10s (": ping" comments), so
+  // a healthy stream always delivers bytes well within this window. If the
+  // network dies silently (mobile handoff, NAT drop with no FIN), reader.read()
+  // would otherwise hang forever with no error and no UI feedback. Four missed
+  // heartbeats = the connection is dead; cancel the read so the loop exits and
+  // we surface a drop the caller can act on.
+  const IDLE_TIMEOUT_MS = 45_000
+  let idleDropped = false
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const armIdleWatchdog = () => {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      idleDropped = true
+      reader.cancel().catch(() => {})
+    }, IDLE_TIMEOUT_MS)
+  }
+
   // Named-event tracking — hoisted OUTSIDE the read loop so an `event:`
   // line and its paired `data:` line can survive chunk boundaries.
   let pendingEvent: string | null = null
@@ -130,9 +174,11 @@ export async function fetchSSE(
   let chunkCount = 0
 
   try {
+    armIdleWatchdog()
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
+      armIdleWatchdog()
 
       buffer += decoder.decode(value, { stream: true })
 
@@ -169,6 +215,11 @@ export async function fetchSSE(
         }
       }
     }
+    // Watchdog fired: no bytes (not even heartbeats) for the full idle
+    // window — the socket is dead regardless of whether content arrived.
+    if (idleDropped) {
+      throw new SSEDropError('Connection lost — no data received. Please retry.')
+    }
     // Stream closed cleanly without a terminator — treat as a drop if we
     // were mid-response. Empty stream (no chunks AT ALL) might just be a
     // successful POST with no body to return; let those finish as onDone.
@@ -177,6 +228,7 @@ export async function fetchSSE(
     }
     onDone?.()
   } finally {
+    clearTimeout(idleTimer)
     reader.cancel().catch(() => {})
   }
 }

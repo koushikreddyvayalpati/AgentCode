@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -26,6 +27,14 @@ const deadLetterKey = "{queue}:submissions:dead"
 // shipped to the DLQ. 3 covers most transient Claude/network blips.
 const MaxAttempts = 3
 
+// processingKeyPrefix + workerID = this worker's processing list. Dequeue
+// BLMOVEs jobs here instead of BRPOPing them into thin air, so a worker that
+// crashes mid-eval leaves the entry behind for DrainProcessing to requeue on
+// next startup (at-least-once delivery instead of BRPOP's at-most-once).
+// Keeps the {queue} hash-tag: BLMOVE source and destination must live on the
+// same Redis Cluster slot or Upstash rejects the command as cross-slot.
+const processingKeyPrefix = "{queue}:submissions:processing:"
+
 type EvalJob struct {
 	SubmissionID   string `json:"submission_id"`
 	UserID         string `json:"user_id"`
@@ -39,14 +48,41 @@ type EvalJob struct {
 	// LastError captures the failure reason at the most recent attempt.
 	// Helps operators decide whether to fix-and-replay or drop.
 	LastError string `json:"last_error,omitempty"`
+
+	// raw is the exact payload BLMOVEd into the processing list. Ack and
+	// Retry LREM by this value — re-marshalling the struct would produce
+	// different bytes (Attempts increments) and the LREM would miss.
+	// Unexported: never serialized, only set by Dequeue.
+	raw string
 }
 
 type Queue struct {
-	rdb *redis.Client
+	rdb      *redis.Client
+	workerID string
 }
 
 func NewQueue(rdb *redis.Client) *Queue {
-	return &Queue{rdb: rdb}
+	return &Queue{rdb: rdb, workerID: WorkerIDFromEnv()}
+}
+
+// WorkerIDFromEnv identifies this worker's processing list. FLY_ALLOC_ID is
+// stable across restarts of the same Fly machine, so a crashed worker drains
+// its own leftovers when it comes back. Hostname covers Docker/local dev.
+// NOTE: if a machine is destroyed (not restarted), its processing list is
+// orphaned until an operator requeues it — the "processing" depth gauge
+// surfaces this.
+func WorkerIDFromEnv() string {
+	if id := os.Getenv("FLY_ALLOC_ID"); id != "" {
+		return id
+	}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		return host
+	}
+	return fmt.Sprintf("pid-%d", os.Getpid())
+}
+
+func (q *Queue) processingKey() string {
+	return processingKeyPrefix + q.workerID
 }
 
 func (q *Queue) Enqueue(ctx context.Context, job EvalJob) error {
@@ -60,34 +96,82 @@ func (q *Queue) Enqueue(ctx context.Context, job EvalJob) error {
 	return nil
 }
 
-// Dequeue blocks up to blockSecs waiting for a job (BRPOP).
+// Dequeue blocks up to blockSecs waiting for a job (BLMOVE).
 //
-// CRITICAL: ctx must NOT have a short deadline — the whole point of BRPOP is to
+// Reliable-queue pattern: BLMOVE atomically pops the oldest job off the main
+// queue AND parks it in this worker's processing list. The entry stays there
+// until Ack (success) or Retry (failure) removes it — so a worker that crashes
+// or is OOM-killed mid-eval leaves the job parked, and DrainProcessing requeues
+// it on next startup instead of the submission hanging "pending" forever.
+//
+// CRITICAL: ctx must NOT have a short deadline — the whole point of BLMOVE is to
 // block until a job arrives. The caller should use a background context with no
 // deadline, OR a context whose deadline is strictly longer than blockSecs.
 //
-// We use a BRPOP timeout (not ctx deadline) for the blocking wait so we can loop
+// We use a BLMOVE timeout (not ctx deadline) for the blocking wait so we can loop
 // back and re-check the shutdown signal. blockSecs=5 means: "wait up to 5s, then
 // return redis.Nil so the caller can check ctx.Done() and loop."
 func (q *Queue) Dequeue(ctx context.Context, blockSecs int) (*EvalJob, error) {
 	timeout := time.Duration(blockSecs) * time.Second
 
-	// BRPop accepts a Go duration as the block timeout (since go-redis v9).
 	// Using timeout here (not 0) means it returns redis.Nil after blockSecs,
 	// which lets the caller re-check the shutdown signal every cycle.
-	result, err := q.rdb.BRPop(ctx, timeout, queueKey).Result()
+	payload, err := q.rdb.BLMove(ctx, queueKey, q.processingKey(), "RIGHT", "LEFT", timeout).Result()
 	if err != nil {
 		return nil, err // includes redis.Nil on timeout — caller continues loop
 	}
-	if len(result) < 2 {
-		return nil, fmt.Errorf("unexpected brpop result length: %d", len(result))
-	}
 
 	var job EvalJob
-	if err := json.Unmarshal([]byte(result[1]), &job); err != nil {
-		return nil, fmt.Errorf("unmarshal eval job: %w", err)
+	if err := json.Unmarshal([]byte(payload), &job); err != nil {
+		// Poison payload: if it stayed in the processing list, every restart
+		// would drain it back onto the main queue and fail again, forever.
+		// Quarantine it in the DLQ instead.
+		_, txErr := q.rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.LPush(ctx, deadLetterKey, payload)
+			p.LRem(ctx, q.processingKey(), 1, payload)
+			return nil
+		})
+		if txErr != nil {
+			return nil, fmt.Errorf("unmarshal eval job (DLQ quarantine also failed: %v): %w", txErr, err)
+		}
+		return nil, fmt.Errorf("unmarshal eval job (payload quarantined to DLQ): %w", err)
 	}
+	job.raw = payload
 	return &job, nil
+}
+
+// Ack removes a successfully processed job from this worker's processing list.
+// Call it after the eval result is committed (Retry covers the failure paths).
+// If the LREM fails, the entry is redelivered after the next restart —
+// duplicate work, never lost work; re-evaluating is safe (UPDATE by ID).
+func (q *Queue) Ack(ctx context.Context, job *EvalJob) error {
+	if job.raw == "" {
+		return nil // job didn't come from Dequeue — nothing parked
+	}
+	if err := q.rdb.LRem(ctx, q.processingKey(), 1, job.raw).Err(); err != nil {
+		return fmt.Errorf("ack lrem: %w", err)
+	}
+	return nil
+}
+
+// DrainProcessing moves every entry left in this worker's processing list back
+// onto the main queue. Run once on worker startup: entries can only be there
+// if a previous process with the same worker ID died between Dequeue and
+// Ack/Retry. Popping LEFT (newest) and pushing RIGHT — the side Dequeue
+// consumes from — preserves original FIFO order and puts the recovered jobs,
+// which are already the oldest, at the front of the line.
+func (q *Queue) DrainProcessing(ctx context.Context) (int, error) {
+	moved := 0
+	for {
+		err := q.rdb.LMove(ctx, q.processingKey(), queueKey, "LEFT", "RIGHT").Err()
+		if err == redis.Nil {
+			return moved, nil // list empty (or never existed)
+		}
+		if err != nil {
+			return moved, fmt.Errorf("drain processing list: %w", err)
+		}
+		moved++
+	}
 }
 
 // Retry re-enqueues a failed job, incrementing Attempts and recording the
@@ -111,8 +195,19 @@ func (q *Queue) Retry(ctx context.Context, job EvalJob, lastErr error) (requeued
 	if mErr != nil {
 		return false, fmt.Errorf("marshal retry job: %w", mErr)
 	}
-	if pushErr := q.rdb.LPush(ctx, target, b).Err(); pushErr != nil {
-		return false, fmt.Errorf("retry push: %w", pushErr)
+	// Push + processing-list cleanup in one MULTI/EXEC (all keys share the
+	// {queue} hash-tag, so the transaction is single-slot). If it fails, the
+	// original entry stays parked and startup drain redelivers it — the job
+	// can be duplicated but never lost.
+	_, txErr := q.rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.LPush(ctx, target, b)
+		if job.raw != "" {
+			p.LRem(ctx, q.processingKey(), 1, job.raw)
+		}
+		return nil
+	})
+	if txErr != nil {
+		return false, fmt.Errorf("retry push: %w", txErr)
 	}
 	return target == queueKey, nil
 }
@@ -127,4 +222,11 @@ func (q *Queue) DeadLetterDepth(ctx context.Context) (int64, error) {
 // Paired with DeadLetterDepth for the queue-health gauge.
 func (q *Queue) MainDepth(ctx context.Context) (int64, error) {
 	return q.rdb.LLen(ctx, queueKey).Result()
+}
+
+// ProcessingDepth returns the number of jobs currently parked in this worker's
+// processing list. Normally tracks in-flight concurrency; a non-zero value
+// while the worker is idle means orphaned entries awaiting drain/operator.
+func (q *Queue) ProcessingDepth(ctx context.Context) (int64, error) {
+	return q.rdb.LLen(ctx, q.processingKey()).Result()
 }

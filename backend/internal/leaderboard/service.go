@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agentcode/backend/pkg/cache"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
@@ -226,26 +227,46 @@ func (s *Service) getCachedProfile(ctx context.Context, userID string) (*CachedP
 	return m[userID], nil
 }
 
+// maxLeaderboardOffset caps pagination depth. Unbounded offsets would let
+// arbitrary query params (a) inflate the L1 cache map without limit and
+// (b) force deep ZSET range reads — O(log N + offset + limit) each.
+// No legitimate client pages past the top 10k.
+const maxLeaderboardOffset = 10_000
+
 // GetGlobal returns the global leaderboard. Reads from Redis ZSET for O(log N + limit)
 // performance, falls back to Postgres view if ZSET is empty.
 func (s *Service) GetGlobal(ctx context.Context, limit, offset int) ([]LeaderboardEntry, error) {
-	if limit == 0 || limit > 100 {
+	if limit <= 0 || limit > 100 {
 		limit = 100
 	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > maxLeaderboardOffset {
+		offset = maxLeaderboardOffset
+	}
 
-	cacheKey := fmt.Sprintf("cache:leaderboard:global:%d:%d", limit, offset)
+	// L1 key is version-less: after an invalidation, other pods serve at most
+	// localCacheTTL (5s) of staleness — the same bound the design always had.
+	localKey := fmt.Sprintf("cache:leaderboard:global:%d:%d", limit, offset)
 
 	// L1: in-process cache (5s TTL). Sub-ms, zero network.
 	// 99% of polls hit this layer at typical traffic.
-	if entries, ok := s.getLocal(cacheKey); ok {
+	if entries, ok := s.getLocal(localKey); ok {
 		return entries, nil
 	}
+
+	// L2 key embeds the invalidation version: a single INCR orphans every
+	// cached page (they age out via TTL) instead of a Redis-blocking KEYS scan.
+	// The version GET only runs on L1 miss — once per 5s per page per pod.
+	ver := cache.LeaderboardVersion(ctx, s.rdb)
+	cacheKey := fmt.Sprintf("cache:leaderboard:global:v%s:%d:%d", ver, limit, offset)
 
 	// L2: Redis cache (5min TTL). One WAN round-trip.
 	if cached, err := s.rdb.Get(ctx, cacheKey).Bytes(); err == nil {
 		var entries []LeaderboardEntry
 		if json.Unmarshal(cached, &entries) == nil {
-			s.setLocal(cacheKey, entries)
+			s.setLocal(localKey, entries)
 			return entries, nil
 		}
 	}
@@ -286,7 +307,7 @@ func (s *Service) GetGlobal(ctx context.Context, limit, offset int) ([]Leaderboa
 			if b, err := json.Marshal(entries); err == nil {
 				s.rdb.Set(ctx, cacheKey, b, 5*time.Minute)
 			}
-			s.setLocal(cacheKey, entries)
+			s.setLocal(localKey, entries)
 			return entries, nil
 		}
 	}
@@ -314,7 +335,7 @@ func (s *Service) GetGlobal(ctx context.Context, limit, offset int) ([]Leaderboa
 	if b, err := json.Marshal(entries); err == nil {
 		s.rdb.Set(ctx, cacheKey, b, 5*time.Minute)
 	}
-	s.setLocal(cacheKey, entries)
+	s.setLocal(localKey, entries)
 	return entries, rows.Err()
 }
 
@@ -571,21 +592,19 @@ func (s *Service) EnsureTodaysDailyChallenge(ctx context.Context) error {
 	return nil
 }
 
-// InvalidateCache deletes all cached leaderboard pages from Redis. Called
-// after a submission completes so the next /api/v1/leaderboard read returns
-// fresh data including the user's just-updated total_score.
+// InvalidateCache invalidates all cached leaderboard pages. Called after a
+// submission completes so the next /api/v1/leaderboard read returns fresh data
+// including the user's just-updated total_score.
 //
-// Cheap: a single SCAN + DEL pipeline. global_rank still lags up to one cron
-// tick (60s) — acceptable for the score-update-visible-immediately UX.
+// O(1): a single INCR on the version counter orphans every cached page, which
+// then ages out via its own TTL. (The previous KEYS scan was O(keyspace) and
+// blocked Redis — single-threaded — for the entire sweep.) This pod's L1 is
+// cleared immediately; other pods' L1 expires within localCacheTTL (5s).
 func (s *Service) InvalidateCache(ctx context.Context) error {
-	keys, err := s.rdb.Keys(ctx, "cache:leaderboard:*").Result()
-	if err != nil {
-		return fmt.Errorf("scan leaderboard cache keys: %w", err)
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	return s.rdb.Del(ctx, keys...).Err()
+	s.localCacheMu.Lock()
+	s.localCache = make(map[string]localCacheEntry)
+	s.localCacheMu.Unlock()
+	return cache.BumpLeaderboardVersion(ctx, s.rdb)
 }
 
 // RecalculateRanks invokes the SQL function that updates users.global_rank
@@ -641,6 +660,12 @@ func (s *Service) SyncToRedis(ctx context.Context) error {
 	}
 	defer rows.Close()
 
+	// syncBatchSize bounds pipeline memory: 2 commands per user, flushed every
+	// 1000 users. Without chunking, a full sync buffers every command in
+	// process memory before one giant Exec — at millions of users that OOMs
+	// the worker and stalls Redis with a single multi-million-command burst.
+	const syncBatchSize = 1000
+
 	pipe := s.rdb.Pipeline()
 	count := 0
 
@@ -675,6 +700,13 @@ func (s *Service) SyncToRedis(ctx context.Context) error {
 			pipe.HSet(ctx, profilesHashKey, id, b)
 		}
 		count++
+
+		if count%syncBatchSize == 0 {
+			if _, err := pipe.Exec(ctx); err != nil {
+				return fmt.Errorf("sync pipeline batch: %w", err)
+			}
+			pipe = s.rdb.Pipeline()
+		}
 	}
 	if rows.Err() != nil {
 		return fmt.Errorf("rows error: %w", rows.Err())

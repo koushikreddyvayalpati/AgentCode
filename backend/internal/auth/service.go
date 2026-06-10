@@ -279,17 +279,41 @@ func sanitiseUsername(s string) string {
 	return strings.Trim(b.String(), "-_")
 }
 
+// refreshGraceTTL is the reuse window for a just-rotated refresh token.
+//
+// Strict single-use rotation (the previous GETDEL) caused random logouts in
+// production: NextAuth's jwt callback runs concurrently across browser tabs
+// and server renders, so two refreshes race holding the SAME old token — the
+// loser got "invalid refresh token" and that tab's session died. The fix is
+// the industry-standard "reuse interval" (Auth0 ships the same default):
+// after the first use, the old token stays valid for a short grace window so
+// every concurrent racer succeeds (each minting its own fresh session pair),
+// then it expires for good. A stolen token replayed outside the window still
+// fails exactly as before.
+const refreshGraceTTL = 60 * time.Second
+
 func (s *Service) Refresh(ctx context.Context, rawToken string) (*TokenPair, error) {
 	hashed := HashRefreshToken(rawToken)
 	key := "session:" + hashed
 
-	// GETDEL atomically reads and deletes in a single round-trip (Redis 6.2+).
-	// The previous GET-then-DEL pattern had a race: two concurrent refresh requests
-	// could both read the same token before either deleted it, allowing a session
-	// to be used twice. GETDEL closes that window entirely.
-	userID, err := s.rdb.GetDel(ctx, key).Result()
+	userID, err := s.rdb.Get(ctx, key).Result()
 	if err != nil {
 		return nil, fmt.Errorf("invalid refresh token")
+	}
+
+	// Shorten the old token's life to the grace window instead of deleting it.
+	// ExpireLT applies the new TTL only if it is LESS than the current one:
+	//   - first refresh: ~7d remaining → clamped to 60s ✓
+	//   - racer inside the window: 40s remaining → 60s NOT applied ✓
+	// The second property matters — a plain EXPIRE would reset the clock on
+	// every replay, making a stolen token immortal under continuous use.
+	if expErr := s.rdb.ExpireLT(ctx, key, refreshGraceTTL).Err(); expErr != nil {
+		// Couldn't arm the grace window — fall back to strict single-use
+		// (the original semantics) rather than leaving a 7-day-lived token
+		// that was supposed to be consumed.
+		if delErr := s.rdb.Del(ctx, key).Err(); delErr != nil {
+			return nil, fmt.Errorf("rotate refresh token: %w", delErr)
+		}
 	}
 
 	var u User
