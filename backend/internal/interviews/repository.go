@@ -38,6 +38,10 @@ type Session struct {
 	// the canonical phase when re-mounting the page; the local phaseOverride
 	// state is hydrated from this on session load.
 	CurrentPhase   string          `json:"current_phase"`
+	// PhaseEnteredAt is when CurrentPhase began. The client computes exact
+	// phase-elapsed (now − phase_entered_at) so a refresh resumes the phase
+	// clock precisely instead of falling back to the time-ladder estimate.
+	PhaseEnteredAt time.Time       `json:"phase_entered_at"`
 }
 
 type Repository struct {
@@ -53,9 +57,9 @@ func (r *Repository) Create(ctx context.Context, userID, problemID, mode string,
 	err := r.db.QueryRow(ctx, `
 		INSERT INTO interview_sessions (user_id, problem_id, mode, time_limit_secs, transcript)
 		VALUES ($1, $2, $3::interview_mode, $4, '[]'::jsonb)
-		RETURNING id, user_id, problem_id, mode, time_limit_secs, transcript, completed, started_at, current_phase
+		RETURNING id, user_id, problem_id, mode, time_limit_secs, transcript, completed, started_at, current_phase, phase_entered_at
 	`, userID, problemID, mode, timeLimitSecs).Scan(
-		&s.ID, &s.UserID, &s.ProblemID, &s.Mode, &s.TimeLimitSecs, &s.Transcript, &s.Completed, &s.StartedAt, &s.CurrentPhase,
+		&s.ID, &s.UserID, &s.ProblemID, &s.Mode, &s.TimeLimitSecs, &s.Transcript, &s.Completed, &s.StartedAt, &s.CurrentPhase, &s.PhaseEnteredAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
@@ -74,12 +78,12 @@ func (r *Repository) GetByID(ctx context.Context, id, userID string) (*Session, 
 	err := r.db.QueryRow(ctx, `
 		SELECT id, user_id, problem_id, mode, time_limit_secs, time_used_secs,
 		       transcript, final_score, verdict, verdict_reason, dimension_scores,
-		       completed, started_at, ended_at, current_phase
+		       completed, started_at, ended_at, current_phase, phase_entered_at
 		FROM interview_sessions WHERE id = $1 AND user_id = $2
 	`, id, userID).Scan(
 		&s.ID, &s.UserID, &s.ProblemID, &s.Mode, &s.TimeLimitSecs, &s.TimeUsedSecs,
 		&s.Transcript, &s.FinalScore, &s.Verdict, &s.VerdictReason, &s.DimensionScores,
-		&s.Completed, &s.StartedAt, &s.EndedAt, &s.CurrentPhase,
+		&s.Completed, &s.StartedAt, &s.EndedAt, &s.CurrentPhase, &s.PhaseEnteredAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -186,11 +190,21 @@ func (r *Repository) GetUsernameByID(ctx context.Context, userID string) (string
 
 // UpdatePhase persists the current phase on the session row. Called whenever
 // a phase advance fires (tool or fallback) so a browser refresh or alternate
-// tab sees the up-to-date phase. Idempotent: setting same phase is a no-op.
+// tab sees the up-to-date phase.
+//
+// phase_entered_at is reset to NOW() ONLY when the phase actually changes
+// (guarded by `current_phase IS DISTINCT FROM $2`). This matters because a
+// turn can re-assert the same phase — without the guard, every turn would
+// reset the phase clock and the client's phase-elapsed would never advance.
+// IS DISTINCT FROM (not <>) so a NULL legacy value still triggers the update.
 func (r *Repository) UpdatePhase(ctx context.Context, id, phase string) error {
 	_, err := r.db.Exec(ctx, `
 		UPDATE interview_sessions
-		SET current_phase = $2
+		SET current_phase    = $2,
+		    phase_entered_at  = CASE
+		                          WHEN current_phase IS DISTINCT FROM $2 THEN NOW()
+		                          ELSE phase_entered_at
+		                        END
 		WHERE id = $1 AND completed = false
 	`, id, phase)
 	return err

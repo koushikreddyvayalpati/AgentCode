@@ -201,13 +201,26 @@ export default function InterviewPage({ params }: Props) {
   // starts un-touched; a server response with `axes_touched` flips them to
   // covered. Backend can populate this; for now we infer client-side from
   // keyword heuristics over the user's text.
+  //
+  // Persisted to localStorage keyed by interview id so a browser refresh
+  // doesn't blank the chips mid-session. This is a pure pacing hint (server
+  // scoring is authoritative), so localStorage is the right tier — no need to
+  // round-trip a heuristic to the DB. `coverageHydratedRef` gates the save
+  // effect so the initial empty Set doesn't clobber a stored value before the
+  // hydrate effect has run.
   const [axesTouched, setAxesTouched] = useState<Set<string>>(new Set())
+  const coverageHydratedRef = useRef(false)
 
   // Server-driven phase override. When the interviewer calls advance_phase
   // the SSE handler sets this; useInterviewTimer below picks it up so the
   // pipeline dots, phase label, and phase-instruction sent on the next turn
   // all reflect Claude's decision rather than waiting for the timer to roll.
   const [phaseOverride, setPhaseOverride] = useState<string | null>(null)
+  // When the current phase began (ISO8601). Hydrated from the persisted
+  // phase_entered_at on mount and bumped to "now" each time a phase_change
+  // SSE event fires, so the phase clock is exact both live and after a
+  // refresh. Drives useInterviewTimer's phase-elapsed computation.
+  const [phaseEnteredAt, setPhaseEnteredAt] = useState<string | null>(null)
 
   // Send-error banner. Set when an SSE turn fails after the optimistic user
   // message was appended; cleared when the user retries or starts another turn.
@@ -277,6 +290,7 @@ export default function InterviewPage({ params }: Props) {
     interview?.started_at ?? null,
     interview?.time_limit_secs ?? 2700,
     phaseOverride,
+    phaseEnteredAt,
   )
 
 
@@ -427,6 +441,11 @@ export default function InterviewPage({ params }: Props) {
             try {
               const payload = JSON.parse(data) as { to: string; reason?: string }
               setPhaseOverride(payload.to)
+              // The advance just happened — reset the phase clock to now so
+              // the "phase remaining" budget restarts from this moment. The
+              // server's UpdatePhase sets phase_entered_at=NOW() in the same
+              // turn, so this matches what a subsequent refresh would load.
+              setPhaseEnteredAt(new Date().toISOString())
             } catch { /* malformed event — ignore */ }
           } else if (name === 'error') {
             acc = '' // suppress empty assistant entry commit in onDone
@@ -510,14 +529,52 @@ export default function InterviewPage({ params }: Props) {
     catch { /* private browsing */ }
   }, [])
 
-  // Hydrate phaseOverride from the server-persisted current_phase on load.
-  // Prevents browser refresh from "rewinding" the interview to the
-  // time-based phase. Only sync on the initial mount of an interview.
+  // Hydrate phase state from the server-persisted session on load. Prevents
+  // a browser refresh from "rewinding" the interview to the time-based phase
+  // (the desync bug) and restores the exact phase clock via phase_entered_at.
+  // Keyed on interview.id so it only re-runs when a different session loads,
+  // not on every transcript append.
   useEffect(() => {
-    if (interview?.current_phase && interview.current_phase !== 'clarification') {
+    if (!interview?.id) return
+    // current_phase is authoritative even when it's 'clarification' — a long
+    // clarification phase must not be overridden by the time-ladder. Setting
+    // the override unconditionally (not just for non-clarification) is the
+    // fix for the slow-conversation desync.
+    if (interview.current_phase) {
       setPhaseOverride(interview.current_phase)
     }
-  }, [interview?.id, interview?.current_phase])
+    if (interview.phase_entered_at) {
+      setPhaseEnteredAt(interview.phase_entered_at)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interview?.id])
+
+  // Hydrate the coverage tracker from localStorage on session load, so a
+  // refresh restores which rubric axes the candidate has already touched.
+  useEffect(() => {
+    if (!interview?.id) return
+    try {
+      const raw = localStorage.getItem(`agentcode:interview:${interview.id}:axes`)
+      if (raw) {
+        const arr = JSON.parse(raw) as string[]
+        if (Array.isArray(arr) && arr.length) setAxesTouched(new Set(arr))
+      }
+    } catch { /* private browsing / malformed — start empty */ }
+    coverageHydratedRef.current = true
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interview?.id])
+
+  // Persist coverage on every change, but only after hydration has run so the
+  // initial empty Set can't overwrite a stored value on first mount.
+  useEffect(() => {
+    if (!interview?.id || !coverageHydratedRef.current) return
+    try {
+      localStorage.setItem(
+        `agentcode:interview:${interview.id}:axes`,
+        JSON.stringify(Array.from(axesTouched)),
+      )
+    } catch { /* quota / private browsing — non-fatal */ }
+  }, [axesTouched, interview?.id])
 
   // The conversational state machine that makes voice-mode feel like a
   // phone call, not a chat:
@@ -621,6 +678,10 @@ export default function InterviewPage({ params }: Props) {
     try {
       const result = await interviews.end(interview.id, session.accessToken)
       setInterview(result)
+      // Session is over — drop the persisted coverage hint so completed
+      // interviews don't accumulate stale localStorage keys.
+      try { localStorage.removeItem(`agentcode:interview:${interview.id}:axes`) }
+      catch { /* private browsing — nothing to clean */ }
     } catch (err) {
       console.error(err)
       setLoadError('Could not finalize your interview. Please try again.')

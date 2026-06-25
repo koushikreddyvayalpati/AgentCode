@@ -35,11 +35,18 @@ export interface InterviewTimerState {
 export function useInterviewTimer(
   startedAt: string | null,
   limitSecs: number,
-  // Server-driven override. When the interviewer's advance_phase tool succeeds,
-  // this is set to the new phase id; the hook then forces the phase indicator
-  // forward, ignoring the time-based calculation. Time keeps ticking for the
-  // total countdown — only the phase label and remaining-time are overridden.
+  // Server-driven phase. The interviewer advances phases conversationally via
+  // the advance_phase tool, NOT on a wall-clock schedule — so this, not the
+  // time-ladder, is the source of truth for which phase the session is in.
+  // Hydrated from the persisted current_phase on mount and updated live when
+  // a phase_change SSE event fires. When null/unknown, we fall back to the
+  // time-ladder estimate (only relevant before the first advance).
   phaseOverride?: string | null,
+  // When the current phase began (ISO8601). Lets us compute phase-elapsed as
+  // (now − phaseEnteredAt), which survives a refresh exactly. Without it we
+  // approximate from the time-ladder boundary, which desyncs whenever the
+  // conversation pace differs from the configured phase budget.
+  phaseEnteredAt?: string | null,
 ): InterviewTimerState {
   const [now, setNow] = useState(() => Date.now())
 
@@ -53,32 +60,42 @@ export function useInterviewTimer(
     : 0
   const totalRemaining = Math.max(0, limitSecs - totalElapsed)
 
-  // Default: time-based phase computation
-  let phaseStartSecs = 0
-  let phaseIndex = PHASES.length - 1
+  // Time-ladder estimate — the cumulative phase position implied by elapsed
+  // time. Used only as a fallback when the server hasn't told us the phase yet.
+  let ladderStartSecs = 0
+  let ladderIdx = PHASES.length - 1
   for (let i = 0; i < PHASES.length; i++) {
-    const end = phaseStartSecs + PHASES[i].durationSecs
+    const end = ladderStartSecs + PHASES[i].durationSecs
     if (totalElapsed < end) {
-      phaseIndex = i
+      ladderIdx = i
       break
     }
-    if (i < PHASES.length - 1) phaseStartSecs += PHASES[i].durationSecs
+    if (i < PHASES.length - 1) ladderStartSecs += PHASES[i].durationSecs
   }
 
-  // If the server has advanced the phase, snap forward (never backward).
-  if (phaseOverride) {
-    const overrideIdx = PHASES.findIndex(p => p.id === phaseOverride)
-    if (overrideIdx > phaseIndex) {
-      phaseIndex = overrideIdx
-      // Recompute phaseStartSecs for the new index so the phase remaining
-      // displays correctly (using the configured duration as a budget).
-      phaseStartSecs = 0
-      for (let i = 0; i < overrideIdx; i++) phaseStartSecs += PHASES[i].durationSecs
-    }
-  }
-
+  // Resolve the authoritative phase index. Server phase wins outright when
+  // present and valid; otherwise the time-ladder estimate stands in.
+  const overrideIdx = phaseOverride ? PHASES.findIndex(p => p.id === phaseOverride) : -1
+  const phaseIndex = overrideIdx >= 0 ? overrideIdx : ladderIdx
   const phase = PHASES[phaseIndex]
-  const phaseElapsed   = totalElapsed - phaseStartSecs
+
+  // Phase-elapsed: prefer the exact (now − phaseEnteredAt) when we have a
+  // server timestamp. This is what makes a refresh resume the phase clock
+  // precisely. Fall back to the ladder boundary only when the timestamp is
+  // missing (e.g. a stale cached session payload, or before hydration).
+  let phaseElapsed: number
+  if (phaseEnteredAt) {
+    phaseElapsed = Math.max(0, Math.floor((now - new Date(phaseEnteredAt).getTime()) / 1000))
+  } else if (overrideIdx >= 0) {
+    // Server phase known but no entry timestamp: anchor to that phase's
+    // ladder start so remaining is at least computed against the right budget.
+    let s = 0
+    for (let i = 0; i < overrideIdx; i++) s += PHASES[i].durationSecs
+    phaseElapsed = Math.max(0, totalElapsed - s)
+  } else {
+    phaseElapsed = Math.max(0, totalElapsed - ladderStartSecs)
+  }
+
   const phaseRemaining = Math.max(0, phase.durationSecs - phaseElapsed)
   const isPhaseEnding  = phaseRemaining > 0 && phaseRemaining <= 30
 

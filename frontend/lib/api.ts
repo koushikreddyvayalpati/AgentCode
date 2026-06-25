@@ -542,6 +542,10 @@ export interface InterviewSession {
   started_at: string
   ended_at?: string
   current_phase: 'clarification' | 'answering' | 'deep_dive' | 'wrap_up'
+  // When current_phase began (ISO8601). The interview timer uses this to
+  // compute exact phase-elapsed across a page refresh. Optional so older
+  // cached responses without it still typecheck.
+  phase_entered_at?: string
 }
 
 export interface TranscriptEntry {
