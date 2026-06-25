@@ -23,7 +23,7 @@
     "lucide-react": "^0.400.0",
     "next": "^14.2.35",
     "next-auth": "^4.24.14",
-    "react": "^18.3.1",
+    "react": "^19.2.7",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
     "recharts": "^2.12.7",
@@ -31,7 +31,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
-    "@types/react": "^18.3.3",
+    "@types/react": "^19.2.17",
     "@types/react-dom": "^18.3.0",
     "autoprefixer": "^10.4.19",
     "eslint": "^8.57.0",
