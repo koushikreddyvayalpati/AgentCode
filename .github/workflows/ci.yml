@@ -40,7 +40,75 @@ jobs:
       - name: go test
         # -race catches the concurrency bugs we’d otherwise hit at 3am in prod.
         # -count=1 skips the test cache so flakes surface here, not in deploy.
-        run: go test -race -count=1 ./...
+        # -short skips the E2E suite (which requires a real Postgres) so
+        # this fast job stays under 30s. The dedicated backend-e2e job below
+        # runs the integration suite against a fresh Postgres service.
+        run: go test -race -count=1 -short ./...
+
+  # ── Backend E2E (integration) ────────────────────────────────────────────
+  # Runs the trigger-cascade tests against a real Postgres so a regressed
+  # migration / dropped trigger / renamed column fails CI rather than
+  # surfacing as silent data corruption in prod.
+  #
+  # Uses a sidecar `postgres:16` service container so the schema is fresh
+  # every run — no shared DB state, no clean-up race between runs.
+  # Migrations apply via the same files dev uses (the 00X_*.sql series),
+  # so the test environment matches local dev exactly.
+  backend-e2e:
+    name: backend · e2e (real Postgres)
+    runs-on: ubuntu-latest
+    # PR-only by default; mainline pushes already passed PR CI. Override
+    # with `[ci-full]` in the commit message to force-run on push if you
+    # want a belt-and-suspenders signal after a rebase.
+    if: github.event_name == 'pull_request' || contains(github.event.head_commit.message, '[ci-full]')
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentcode
+          POSTGRES_PASSWORD: agentcode
+          POSTGRES_DB: agentcode_test
+        ports:
+          - 5432:5432
+        # Health check so the test job waits until pg is actually ready,
+        # not just listening on the port (Postgres binds early but takes
+        # ~1s before queries are accepted).
+        options: >-
+          --health-cmd "pg_isready -U agentcode -d agentcode_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Apply migrations
+        # The schema lives in /backend/migrations as plain .sql files.
+        # Applying them in lexical order matches what `make migrate` does
+        # locally and what dev/staging do at deploy time.
+        env:
+          PGPASSWORD: agentcode
+        run: |
+          for f in migrations/*.sql; do
+            echo "→ $f"
+            psql -h localhost -U agentcode -d agentcode_test -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: go test E2E
+        env:
+          TEST_DATABASE_URL: postgres://agentcode:agentcode@localhost:5432/agentcode_test?sslmode=disable
+        # -timeout 120s is generous; the suite currently runs in ~3s. The
+        # extra room is for the day pg-image cold-start regresses or we
+        # add another scenario.
+        run: go test -race -count=1 -timeout 120s -run 'TestE2E' -v ./internal/submissions/...
 
   # ── Frontend (Next.js) ──────────────────────────────────────────────────
   frontend:

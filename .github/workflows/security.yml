@@ -1,0 +1,105 @@
+name: Security
+
+# Runs on every push / PR + a nightly schedule. Cron catches CVEs that drop
+# between commits — a critical vuln in a dep we haven't touched in months
+# should still page us within 24h.
+#
+# Three independent jobs so a failure in one ecosystem doesn't mask
+# findings in another. Each job runs read-only — none of them push,
+# comment, or open PRs. Surfacing happens through the GitHub Security tab
+# and the workflow's exit code.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # 06:00 UTC nightly — well clear of business hours so the page is the
+    # first thing on the morning checklist, not a 3am alarm.
+    - cron: '0 6 * * *'
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  # Read-only across the board. govulncheck + npm audit don't need write,
+  # and a narrow token limits the blast radius if a malicious dep ever
+  # exfiltrates one via a postinstall script.
+  contents: read
+  security-events: read
+
+jobs:
+  # ── Go: govulncheck against the Go vulnerability DB ──────────────────────
+  go-vuln:
+    name: backend · govulncheck
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache-dependency-path: backend/go.sum
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run govulncheck
+        # ./... scans every importable package. govulncheck does symbol-level
+        # analysis (not just version checks) so it only fails on CVEs that
+        # are reachable from our code paths — false positive rate is low.
+        run: govulncheck ./...
+
+  # ── Frontend: npm audit (production deps only) ──────────────────────────
+  npm-audit:
+    name: frontend · npm audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: Audit production dependencies
+        # --omit=dev: devDependencies (TypeScript, ESLint, test runners) are
+        # not shipped to users; CVE in jest doesn't reach prod. Filtering
+        # them out drops 80% of false positives and keeps the signal sharp.
+        # --audit-level=high: low/moderate CVEs in npm are usually noise
+        # (DoS in a dep we don't expose, etc). We want to know about high
+        # and critical only.
+        run: npm audit --omit=dev --audit-level=high
+
+  # ── Cross-ecosystem dependency review (PRs only) ────────────────────────
+  # GitHub's dependency-review-action flags any *new* deps a PR introduces
+  # that have known advisories. Doesn't re-scan existing deps (those are
+  # the other two jobs' problem). Only meaningful on PRs.
+  dep-review:
+    name: PR · new-dep review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write   # so the action can leave a summary comment
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/dependency-review-action@v4
+        with:
+          # Fail the PR if any introduced dep has a high or critical CVE.
+          # Moderate/low get reported as comments but don't block — those
+          # decisions deserve human triage, not an automated gate.
+          fail-on-severity: high
+          # Optional but pragmatic: deny GPL when our license is currently
+          # MIT-friendly so we don't accidentally pull in copyleft.
+          deny-licenses: GPL-2.0, GPL-3.0

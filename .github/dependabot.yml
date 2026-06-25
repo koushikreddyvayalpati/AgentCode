@@ -1,0 +1,88 @@
+# Dependabot configuration.
+#
+# What we tune for at MVP scale:
+#   - Weekly cadence (not daily). A solo team can't review 20 PRs/week,
+#     and weekly batching means version bumps arrive together so we test
+#     them as a coherent unit.
+#   - Grouped minor/patch updates so 30 npm deps don't produce 30 PRs.
+#     A single "frontend npm patch roll" PR is reviewable in 5 minutes;
+#     30 separate PRs are not.
+#   - Major versions ungrouped — they always need human attention because
+#     they may include breaking changes.
+#   - Allowlist for the three security-critical ecosystems (go, npm, gha)
+#     and nothing else.
+#   - Auto-labels so the dashboard view stays useful.
+#
+# Why not daily / hourly: noise drowns out real findings. The GitHub
+# security advisory feed already escalates critical CVEs out-of-band
+# via `dependency-review-action` in the security workflow, so daily
+# Dependabot would only restate what we already know.
+
+version: 2
+updates:
+  # ── Frontend (Next.js / React / NextAuth) ────────────────────────────────
+  - package-ecosystem: npm
+    directory: '/frontend'
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - frontend
+    commit-message:
+      prefix: deps(frontend)
+      include: scope
+    groups:
+      # Patch + minor updates roll into one PR per ecosystem. Reduces noise
+      # by ~10× without losing per-package change visibility (Dependabot
+      # links each commit to the upstream changelog).
+      frontend-minor-and-patch:
+        update-types: [minor, patch]
+      # Type-only packages get their own group — they almost never break
+      # runtime but break compile, so we want to see them together.
+      types:
+        patterns: ['@types/*']
+
+  # ── Backend (Go modules) ─────────────────────────────────────────────────
+  - package-ecosystem: gomod
+    directory: '/backend'
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - backend
+    commit-message:
+      prefix: deps(backend)
+      include: scope
+    groups:
+      backend-minor-and-patch:
+        update-types: [minor, patch]
+
+  # ── GitHub Actions themselves ────────────────────────────────────────────
+  # Often forgotten. A pinned-version actions/checkout@v3 in a workflow
+  # uses a Node 16 runner Github is sunsetting; the CVE gap here is just
+  # as real as a Go module. Cheap to keep current.
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 3
+    labels:
+      - dependencies
+      - ci
+    commit-message:
+      prefix: deps(ci)
+      include: scope
+    groups:
+      ci-actions:
+        update-types: [minor, patch, major]
