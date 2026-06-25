@@ -54,13 +54,15 @@ export const metadata: Metadata = {
     siteName: 'AgentCode',
     url: SITE_URL,
     locale: 'en_US',
-    images: [{ url: '/og-default.png', width: 1200, height: 630, alt: 'AgentCode' }],
+    // og:image is auto-detected from app/opengraph-image.tsx by Next 14.
+    // Declaring it here too creates a duplicate, lower-priority entry that
+    // some unfurl services (Slack, LinkedIn) cache instead of the dynamic one.
   },
   twitter: {
     card: 'summary_large_image',
     title: 'AgentCode — Practice Agentic AI Interviews',
     description: 'Practice real agentic AI interview problems with AI evaluation. 20 mock interviews/month for $19.',
-    images: ['/og-default.png'],
+    // twitter:image is auto-detected from app/twitter-image.tsx.
   },
 }
 

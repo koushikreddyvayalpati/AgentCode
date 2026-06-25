@@ -51,6 +51,36 @@ function InlineTokens({ text }: { text: string }) {
   )
 }
 
+/**
+ * Decode the `exp` claim from a JWT without verifying the signature.
+ *
+ * Signature verification happens server-side on every API request — the
+ * client never trusts this claim for authorization, only as a hint about
+ * when to refresh. atob() handles both base64 and base64url because every
+ * modern browser is permissive about the characters; we still normalise
+ * the URL-safe alphabet defensively so a `-` or `_` in the payload doesn't
+ * blow up the decode.
+ *
+ * Returns the expiry as a millisecond epoch (matches Date.now()), or
+ * `null` if the token is missing, malformed, or has no `exp` field. A
+ * `null` from this helper means "you can't tell when it expires" which
+ * the caller treats as "don't bother trying to refresh proactively" —
+ * the backend's 401 then surfaces the dead-token state.
+ */
+function jwtExp(token: string | undefined): number | null {
+  if (!token) return null
+  const parts = token.split('.')
+  if (parts.length !== 3) return null
+  try {
+    const payload = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const decoded = JSON.parse(atob(payload + '==='.slice((payload.length + 3) % 4))) as { exp?: number }
+    if (typeof decoded.exp !== 'number') return null
+    return decoded.exp * 1000 // JWT `exp` is seconds since epoch; Date.now() is ms
+  } catch {
+    return null
+  }
+}
+
 function MarkdownText({ text }: { text: string }) {
   const lines = text.split('\n')
   const nodes: React.ReactNode[] = []
@@ -311,20 +341,32 @@ export default function InterviewPage({ params }: Props) {
     const controller = new AbortController()
     sendAbortRef.current = controller
 
-    // Force a session refresh BEFORE the SSE call. NextAuth's JWT callback
-    // refreshes the backend access_token if it's near expiry, but that
-    // callback only fires on a session read — and the interview page only
-    // reads the session once at mount. After 15 min (JWT TTL) the token
-    // held in React state is stale and the backend returns 401, which
-    // surfaces as "invalid or expired token" mid-interview.
-    // `refreshSession()` (NextAuth `update()`) triggers the callback and
-    // returns a session with a fresh token, so each turn ships with a valid
-    // JWT. Falls back to the existing token if the refresh request fails.
+    // Refresh the NextAuth session ONLY when the JWT is close to expiry.
+    //
+    // Why not unconditionally: NextAuth's update() round-trips through the
+    // server (~50-200ms) every time we call it, even when no actual refresh
+    // is needed. At 1 send/8s during voice mode that's >1s/min of pure
+    // wasted latency. By peeking at the JWT's `exp` claim client-side we
+    // can skip the call entirely for ~14 of every 15 minutes.
+    //
+    // The 90-second buffer mirrors NextAuth's own REFRESH_BUFFER_MS in
+    // lib/auth.ts — we trigger the refresh *just before* the server-side
+    // callback would have refreshed anyway, so the result is a single
+    // network round-trip rather than two (peek + refresh).
+    //
+    // Fails open: any parse failure or expired-can't-decode token still
+    // proceeds with whatever token we have. The backend's 401 then surfaces
+    // as the existing SSEConnectError("invalid or expired token") path,
+    // which the user can recover from with a page refresh.
     let token = session.accessToken
-    try {
-      const refreshed = await refreshSession()
-      if (refreshed?.accessToken) token = refreshed.accessToken
-    } catch { /* keep existing token; backend will surface 401 if truly dead */ }
+    const exp = jwtExp(token)
+    const REFRESH_BUFFER_MS = 90_000
+    if (exp !== null && Date.now() + REFRESH_BUFFER_MS >= exp) {
+      try {
+        const refreshed = await refreshSession()
+        if (refreshed?.accessToken) token = refreshed.accessToken
+      } catch { /* keep existing token; backend will surface 401 if truly dead */ }
+    }
 
     let acc = ''
     try {
