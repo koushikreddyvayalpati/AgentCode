@@ -71,11 +71,37 @@ build-local:
 	go build -o bin/worker ./cmd/worker
 
 # ── Tests ──────────────────────────────────────────────────────────────────────
+# Default test target stays "fast" — it does NOT touch Postgres or any
+# external service. Used by `make precommit` and CI on every push. The
+# E2E suite is gated by TEST_DATABASE_URL so this target safely skips it
+# when unset (the `-short` flag also forces the skip explicitly).
 test:
-	go test ./... -race -timeout 60s
+	go test ./... -race -timeout 60s -short
 
 test-verbose:
-	go test ./... -race -timeout 60s -v
+	go test ./... -race -timeout 60s -v -short
+
+# E2E (integration) suite — exercises the full critical path against a real
+# Postgres so the trigger cascade (user_problem_stats / skill_scores /
+# users.total_score / streaks) is actually verified, not mocked.
+#
+# Required env:
+#   TEST_DATABASE_URL=postgres://...   a DB with migrations 001..NNN applied.
+#                                     SAFE on dev DB: tests insert + DELETE
+#                                     their own rows via t.Cleanup. Use a
+#                                     dedicated test DB in CI to be safe.
+#
+# Why a separate target instead of folding into `test`:
+#   - Needs a real PG, which not every dev / contributor has running.
+#   - Slower (~3-5s vs ~2s for the fast tests); we keep precommit snappy.
+#   - Failures here are usually a "DB schema regressed" signal, which
+#     deserves a distinct CI job for clearer ownership.
+test-e2e:
+	@if [ -z "$$TEST_DATABASE_URL" ]; then \
+		echo "ERROR: TEST_DATABASE_URL is not set. Point it at a Postgres with migrations applied."; \
+		exit 1; \
+	fi
+	go test ./internal/submissions/... -race -timeout 120s -run 'TestE2E' -v
 
 # ── Lint ───────────────────────────────────────────────────────────────────────
 lint:

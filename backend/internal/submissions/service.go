@@ -17,15 +17,30 @@ import (
 // Submission count limits now live in pkg/quota (tier-aware: free 5/day,
 // pro 30/day, etc). The constant below is intentionally removed.
 
+// Evaluator is the narrow seam this package depends on for Claude eval.
+// Defined here (consumer side) rather than in pkg/claude so the production
+// implementation stays unaware that submissions even has tests. The real
+// *claude.Client satisfies it; tests inject a fake that returns canned
+// EvalResults without touching the network.
+//
+// Method set intentionally minimal — only what ProcessEvalJob calls, plus
+// the cap check used in Submit. Anything wider would be over-fitting the
+// boundary to today's call graph and would break when claude.Client grows.
+type Evaluator interface {
+	CheckUserCap(ctx context.Context, userID, tier string) error
+	Evaluate(ctx context.Context, input claude.EvalInput) (*claude.EvalResult, error)
+	RecordUserTokens(ctx context.Context, userID string, tokens int)
+}
+
 type Service struct {
 	repo      *Repository
 	queue     *Queue
 	rdb       *redis.Client
-	claudeSvc *claude.Client // tokenCap is wired via claudeClient.WithTokenCap in main.go
+	claudeSvc Evaluator      // *claude.Client in prod, fake in e2e tests
 	quota     *quota.Limiter // per-tier submission count limits (daily + monthly)
 }
 
-func NewService(repo *Repository, queue *Queue, rdb *redis.Client, claudeSvc *claude.Client, q *quota.Limiter) *Service {
+func NewService(repo *Repository, queue *Queue, rdb *redis.Client, claudeSvc Evaluator, q *quota.Limiter) *Service {
 	return &Service{
 		repo:      repo,
 		queue:     queue,
