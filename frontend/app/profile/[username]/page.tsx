@@ -3,19 +3,22 @@ import ProfileView from '@/components/users/ProfileView'
 import { notFound } from 'next/navigation'
 import { getServerSession } from 'next-auth'
 
+// Next 15+: params is a Promise and must be awaited before field access.
 interface Props {
-  params: { username: string }
+  params: Promise<{ username: string }>
 }
 
 export async function generateMetadata({ params }: Props) {
-  return { title: `${params.username} — AgentCode` }
+  const { username } = await params
+  return { title: `${username} — AgentCode` }
 }
 
 export default async function ProfilePage({ params }: Props) {
+  const { username } = await params
   // Fetch profile, calendar, and session in parallel.
   const [profileResult, calendarResult, session] = await Promise.allSettled([
-    users.getByUsername(params.username),
-    users.calendarByUsername(params.username),
+    users.getByUsername(username),
+    users.calendarByUsername(username),
     getServerSession(),
   ])
 
@@ -27,7 +30,7 @@ export default async function ProfilePage({ params }: Props) {
 
   // isSelf: viewer is the profile owner — unlocks submission history + roadmap tabs.
   const sessionData = session.status === 'fulfilled' ? session.value : null
-  const isSelf = sessionData?.user?.name === params.username
+  const isSelf = sessionData?.user?.name === username
 
   return (
     <div className="page">

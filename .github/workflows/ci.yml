@@ -123,14 +123,16 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          # Next 16 requires Node >= 20.9. '22' pins the active LTS line.
+          node-version: '22'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
-        # --legacy-peer-deps required because some packages still pin
-        # next-auth 4 peer ranges. Documented and intentional.
-        run: npm ci --legacy-peer-deps
+        # Clean install — the React 19 / Next 16 upgrade resolved the peer
+        # conflicts that previously required --legacy-peer-deps (next-auth 4
+        # and Excalidraw 0.18 both accept React 19 now).
+        run: npm ci
 
       - name: Type check
         run: npx tsc --noEmit

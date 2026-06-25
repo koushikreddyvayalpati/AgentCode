@@ -8,8 +8,11 @@ import ProblemSearchInput from '@/components/problems/ProblemSearchInput'
 import { NativeSponsorRow } from '@/components/ads/AdSlot'
 import OnboardingChecklist from '@/components/onboarding/OnboardingChecklist'
 
+// Next 15+: searchParams is a Promise. The page awaits it once and passes the
+// resolved object down so ProblemData and the Suspense key see plain values.
+type SearchParams = { difficulty?: string; category?: string; search?: string }
 interface Props {
-  searchParams: { difficulty?: string; category?: string; search?: string }
+  searchParams: Promise<SearchParams>
 }
 
 // Force dynamic rendering. The page reads `searchParams` so Next.js should
@@ -21,7 +24,8 @@ export const dynamic = 'force-dynamic'
 // Server component — fetches the filtered list and passes it to ProblemList.
 // Wrapped in <Suspense> so only this subtree re-renders on filter changes; the
 // ProblemFiltersBar and NavBar above stay mounted and interactive throughout.
-async function ProblemData({ searchParams }: Props) {
+// Receives the ALREADY-resolved searchParams object (parent awaited it).
+async function ProblemData({ searchParams }: { searchParams: SearchParams }) {
   const session = await getServerSession(authOptions)
   const token   = session?.accessToken
 
@@ -52,7 +56,8 @@ function FilterBarFallback() {
   )
 }
 
-export default function ProblemsPage({ searchParams }: Props) {
+export default async function ProblemsPage({ searchParams }: Props) {
+  const sp = await searchParams
   return (
     <div className="page">
       {/*
@@ -107,10 +112,10 @@ export default function ProblemsPage({ searchParams }: Props) {
           // Without this, React can reuse the old boundary and the inner
           // server component fetch returns from RSC cache → search appears
           // not to update even though backend was hit.
-          key={`${searchParams.search ?? ''}|${searchParams.difficulty ?? ''}|${searchParams.category ?? ''}`}
+          key={`${sp.search ?? ''}|${sp.difficulty ?? ''}|${sp.category ?? ''}`}
           fallback={<ProblemListSkeleton />}
         >
-          <ProblemData searchParams={searchParams} />
+          <ProblemData searchParams={sp} />
         </Suspense>
       </div>
     </div>

@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useCallback, useRef, useEffect, Fragment } from 'react'
+import React, { useState, useCallback, useRef, useEffect, Fragment, use } from 'react'
 import { useSession } from 'next-auth/react'
 import dynamic from 'next/dynamic'
 import { interviews, problems, sandbox, type InterviewSession, type TranscriptEntry, type Problem } from '@/lib/api'
@@ -32,7 +32,9 @@ const CODE_LANGS = [
   { id: 'cpp',        label: 'C++'        },
 ] as const
 
-interface Props { params: { slug: string } }
+// Next 15+: params is a Promise even in client components. Unwrapped below
+// with React's use() hook.
+interface Props { params: Promise<{ slug: string }> }
 
 // ── Inline markdown renderer ────────────────────────────────────────────────
 function InlineTokens({ text }: { text: string }) {
@@ -165,6 +167,10 @@ function useReadingTimer(active: boolean) {
 
 // ── Main page ────────────────────────────────────────────────────────────────
 export default function InterviewPage({ params }: Props) {
+  // Unwrap the route params Promise (Next 15+). use() suspends until resolved,
+  // which is instant for params, then `slug` is a plain string usable
+  // synchronously throughout the component.
+  const { slug } = use(params)
   const { data: session, update: refreshSession } = useSession()
   const [interview, setInterview]     = useState<InterviewSession | null>(null)
   const [problem,   setProblem]       = useState<Problem | null>(null)
@@ -625,7 +631,7 @@ export default function InterviewPage({ params }: Props) {
     setLoadingProblem(true)
     setLoadError(null)
     try {
-      const prob = await problems.get(params.slug, session.accessToken)
+      const prob = await problems.get(slug, session.accessToken)
       setProblem(prob)
       setStage('reading')
     } catch (err) {
@@ -637,7 +643,7 @@ export default function InterviewPage({ params }: Props) {
     } finally {
       setLoadingProblem(false)
     }
-  }, [session, params.slug])
+  }, [session, slug])
 
   // Step 2: begin session after reading
   const beginInterview = useCallback(async () => {
@@ -726,7 +732,7 @@ export default function InterviewPage({ params }: Props) {
   // ── Idle — compact launch card (modal-style, replaces the old full-page preview) ──
   if (stage === 'idle') {
     const slugPersona = (() => {
-      const s = params.slug.toLowerCase()
+      const s = slug.toLowerCase()
       if (s.includes('anthropic')) return { name: 'Jordan', co: 'Anthropic' }
       if (s.includes('openai') || s.includes('gpt')) return { name: 'Riley', co: 'OpenAI' }
       if (s.includes('google') || s.includes('deepmind')) return { name: 'Sam', co: 'Google DeepMind' }
@@ -765,7 +771,7 @@ export default function InterviewPage({ params }: Props) {
           <div className="px-5 py-3 border-b border-[var(--border)] bg-[var(--surface-2)]">
             <div className="text-xs uppercase tracking-wider text-[var(--text-3)] mb-1">Problem</div>
             <div className="text-sm font-medium text-[var(--text)] capitalize">
-              {params.slug.replace(/-/g, ' ')}
+              {slug.replace(/-/g, ' ')}
             </div>
           </div>
 
@@ -829,7 +835,7 @@ export default function InterviewPage({ params }: Props) {
                 style={{ background: DIFF_COLOR[problem?.difficulty ?? 'easy'] ?? 'var(--text-3)' }}
               />
               <h1 className="text-sm font-semibold text-[var(--text)] truncate">
-                {problem?.title ?? params.slug.replace(/-/g, ' ')}
+                {problem?.title ?? slug.replace(/-/g, ' ')}
               </h1>
               {problem?.difficulty && (
                 <span className="text-xs font-medium uppercase tracking-wide border border-[var(--border)] px-2 py-0.5 rounded-sm text-[var(--text-3)] shrink-0">
@@ -1019,7 +1025,7 @@ export default function InterviewPage({ params }: Props) {
             style={{ background: DIFF_COLOR[problem?.difficulty ?? 'easy'] ?? 'var(--text-3)' }}
           />
           <span className="text-sm font-semibold text-[var(--text)] truncate flex-1">
-            {problem?.title ?? params.slug.replace(/-/g, ' ')}
+            {problem?.title ?? slug.replace(/-/g, ' ')}
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
             {problem?.difficulty && (
