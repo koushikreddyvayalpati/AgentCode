@@ -17,7 +17,7 @@ import { useSpeechSynthesis } from '@/hooks/useSpeechSynthesis'
 import { useInterviewTimer, PHASES, formatTime } from '@/hooks/useInterviewTimer'
 
 const ProblemMarkdown = dynamic(() => import('@/components/markdown/ProblemMarkdown'))
-const MonacoEditor = dynamic(() => import('@monaco-editor/react'), { ssr: false })
+const MonacoEditor = dynamic(() => import('@/components/editor/MonacoEditor'), { ssr: false })
 
 // Languages available in the E2B sandbox.
 // Non-Python languages run via a Python subprocess shim on the backend

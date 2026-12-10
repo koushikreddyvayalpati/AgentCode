@@ -1,5 +1,11 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  turbopack: {
+    resolveAlias: {
+      // Monaco 0.58 embeds a separate DOMPurify copy in its ESM bundle.
+      './dompurify/dompurify.js': './components/editor/monacoSanitizer.ts',
+    },
+  },
   images: {
     remotePatterns: [
       // GitHub avatars (existing OAuth provider)

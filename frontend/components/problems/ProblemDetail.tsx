@@ -14,7 +14,7 @@ import ProblemTypingChrome from '@/components/problems/ProblemTypingChrome'
 import CompanyChip from '@/components/problems/CompanyChip'
 import dynamic from 'next/dynamic'
 
-const MonacoEditor = dynamic(() => import('@monaco-editor/react'), { ssr: false })
+const MonacoEditor = dynamic(() => import('@/components/editor/MonacoEditor'), { ssr: false })
 
 const ProblemMarkdown = dynamic(() => import('@/components/markdown/ProblemMarkdown'), {
   ssr: false,
