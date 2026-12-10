@@ -117,7 +117,7 @@ export default function SettingsPage() {
           </div>
           <div className="card-body space-y-5">
             <UsageMeter
-              label={tier === 'free' ? 'Mock interviews (Pro only)' : 'Mock interviews this month'}
+              label="Mock interviews this month"
               used={usage?.interviews_used ?? 0}
               limit={usage?.interviews_limit ?? 0}
               loading={!usage}

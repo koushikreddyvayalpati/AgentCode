@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/agentcode/backend/internal/auth"
 	"github.com/agentcode/backend/pkg/respond"
+	"github.com/go-chi/chi/v5"
 )
 
 type Handler struct {
@@ -23,6 +23,7 @@ func NewHandler(svc *Service) *Handler {
 // values (each unique value → cache key explosion → eviction storm). Also
 // rejects probe attempts that try non-enum values to see error responses.
 var allowedDifficulty = map[string]bool{"": true, "easy": true, "medium": true, "hard": true}
+var allowedType = map[string]bool{"": true, "build": true, "debug": true, "optimize": true, "design": true}
 var allowedCategory = map[string]bool{
 	"": true, "react_agent": true, "tool_use": true, "prompt_engineering": true,
 	"memory_systems": true, "multi_agent": true, "evaluation": true,
@@ -61,6 +62,16 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		respond.Error(w, http.StatusBadRequest, "invalid category")
 		return
 	}
+	problemType := q.Get("type")
+	if !allowedType[problemType] {
+		respond.Error(w, http.StatusBadRequest, "invalid problem type")
+		return
+	}
+	access := q.Get("access")
+	if access != "" && access != "free" {
+		respond.Error(w, http.StatusBadRequest, "invalid access filter")
+		return
+	}
 
 	// Cap search length to bound the index scan cost + prevent ReDoS-style
 	// abuse. 80 chars is more than enough for any real problem title.
@@ -76,12 +87,14 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	}
 
 	params := ListParams{
-		Difficulty: difficulty,
-		Category:   category,
-		Company:    company,
-		Search:     search,
-		Limit:      limit,
-		Offset:     offset,
+		Difficulty:  difficulty,
+		Category:    category,
+		ProblemType: problemType,
+		FreeOnly:    access == "free",
+		Company:     company,
+		Search:      search,
+		Limit:       limit,
+		Offset:      offset,
 	}
 
 	userID := ""

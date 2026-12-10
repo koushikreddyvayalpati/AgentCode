@@ -122,7 +122,7 @@ func main() {
 		}
 	}()
 
-	// Cron: recalculate ranks + sync leaderboard scores to Redis ZSET every 10 minutes.
+	// Cron: refresh global ranks every 10 minutes.
 	go func() {
 		// Kick once immediately on startup — recovers from past missed runs
 		// (ranks stuck at 0) without waiting up to 10 min for the first tick.
@@ -130,17 +130,8 @@ func main() {
 		if err := leaderboardSvc.RecalculateRanks(bootCtx); err != nil {
 			slog.Error("startup rank recalculation failed", "err", err)
 		}
-		if err := leaderboardSvc.SyncToRedis(bootCtx); err != nil {
-			slog.Error("startup leaderboard sync failed", "err", err)
-		} else {
-			slog.Info("leaderboard initialized on startup")
-		}
 		bootCancel()
 
-		// 10-minute cadence. At MVP scale with few users, 60s was burning
-		// ~7,200 Redis commands/day (ZADD + HSET + EXPIRE per user per tick)
-		// against the Upstash 500k/day free limit for zero gain.
-		// Switch to event-driven (after each submission) when traffic justifies it.
 		ticker := time.NewTicker(10 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -149,16 +140,8 @@ func main() {
 				return
 			case <-ticker.C:
 				rankCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-				// Order matters: ranks are updated in Postgres FIRST so that the
-				// users.global_rank column is fresh when SyncToRedis writes ZSETs
-				// and the leaderboard query reads ranks. Reverse order = stale ranks.
 				if err := leaderboardSvc.RecalculateRanks(rankCtx); err != nil {
 					slog.Error("leaderboard rank recalculation failed", "err", err)
-				}
-				if err := leaderboardSvc.SyncToRedis(rankCtx); err != nil {
-					slog.Error("leaderboard sync failed", "err", err)
-				} else {
-					slog.Info("leaderboard ranks recalculated + synced to Redis")
 				}
 				cancel()
 			}

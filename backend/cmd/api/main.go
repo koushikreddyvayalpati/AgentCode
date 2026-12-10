@@ -8,6 +8,7 @@ import (
 	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,15 +23,15 @@ import (
 	"github.com/agentcode/backend/internal/problems"
 	"github.com/agentcode/backend/internal/sandbox"
 	"github.com/agentcode/backend/internal/submissions"
-	"github.com/agentcode/backend/pkg/metrics"
 	"github.com/agentcode/backend/internal/users"
 	"github.com/agentcode/backend/pkg/claude"
 	"github.com/agentcode/backend/pkg/config"
+	"github.com/agentcode/backend/pkg/db"
 	"github.com/agentcode/backend/pkg/mail"
+	"github.com/agentcode/backend/pkg/metrics"
+	"github.com/agentcode/backend/pkg/middleware"
 	"github.com/agentcode/backend/pkg/quota"
 	sentryapp "github.com/agentcode/backend/pkg/sentry"
-	"github.com/agentcode/backend/pkg/db"
-	"github.com/agentcode/backend/pkg/middleware"
 )
 
 func main() {
@@ -151,34 +152,19 @@ func main() {
 
 	// Wire up interviews
 	interviewsRepo := interviews.NewRepository(pool)
-	interviewsSvc := interviews.NewService(interviewsRepo, claudeClient, quotaLimiter).WithMailer(mailer)
+	interviewsSvc := interviews.NewService(interviewsRepo, claudeClient).WithMailer(mailer, cfg.FrontendURL)
 	interviewsHandler := interviews.NewHandler(interviewsSvc)
 
 	// Wire up leaderboard
 	leaderboardSvc := leaderboard.NewService(pool, rdb)
 	leaderboardHandler := leaderboard.NewHandler(leaderboardSvc)
 
-	// Warm the leaderboard ZSET at startup so the first request hits Redis, not Postgres.
-	// Runs in background — does not block server start.
-	go func() {
-		warmCtx, warmCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer warmCancel()
-		if err := leaderboardSvc.SyncToRedis(warmCtx); err != nil {
-			slog.Warn("startup leaderboard warm failed", "err", err)
-		}
-	}()
-
 	// Wire up users
 	usersRepo := users.NewRepository(pool)
 	usersSvc := users.NewService(usersRepo, rdb)
 	usersHandler := users.NewHandler(usersSvc).WithTokenCap(tokenCap).WithQuota(quotaLimiter)
 
-	// Cross-pod L1 cache invalidation listener.
-	// Subscribes to Redis pub/sub and evicts stale profile entries from this
-	// pod's in-process memProf cache whenever another pod calls InvalidateMe.
-	// listenerCtx is cancelled on SIGINT/SIGTERM so the goroutine exits cleanly.
 	listenerCtx, cancelListener := context.WithCancel(context.Background())
-	go usersSvc.StartInvalidationListener(listenerCtx)
 	go resultBus.Start(listenerCtx)
 
 	// Wire up billing
@@ -224,13 +210,18 @@ func main() {
 	//
 	// Short, independent timeouts: a slow check shouldn't make the probe
 	// itself time out and trigger a false-negative cascade.
+	var draining atomic.Bool
 	readyz := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		if draining.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"draining"}`))
+			return
+		}
 
 		type check struct {
-			OK    bool   `json:"ok"`
-			Error string `json:"error,omitempty"`
+			OK bool `json:"ok"`
 		}
 		out := struct {
 			Postgres check `json:"postgres"`
@@ -240,7 +231,7 @@ func main() {
 		pgCtx, pgCancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer pgCancel()
 		if err := pool.Ping(pgCtx); err != nil {
-			out.Postgres = check{OK: false, Error: err.Error()}
+			out.Postgres = check{OK: false}
 		} else {
 			out.Postgres = check{OK: true}
 		}
@@ -248,7 +239,7 @@ func main() {
 		rCtx, rCancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer rCancel()
 		if err := rdb.Ping(rCtx).Err(); err != nil {
-			out.Redis = check{OK: false, Error: err.Error()}
+			out.Redis = check{OK: false}
 		} else {
 			out.Redis = check{OK: true}
 		}
@@ -355,23 +346,30 @@ func main() {
 			r.With(idem).Post("/billing/checkout", billingHandler.Checkout)
 			r.Post("/billing/portal", billingHandler.Portal)
 
-			// Pro-only routes
+			// Sandbox execution stays Pro-only.
 			r.Group(func(r chi.Router) {
 				r.Use(authSvc.RequirePro)
-				// fail-closed=true: sandbox/interview are expensive — Redis outage
-				// must not disable their per-user rate protection.
 				r.Use(middleware.SlidingWindowRateLimit(rdb, userKeyFn, 300, time.Minute, true))
-
 				r.Post("/sandbox/run", sandboxHandler.Run)
+			})
 
-				// Idempotent: prevents creating duplicate interview sessions on
-				// network retries (each one would reserve Pro-tier capacity).
-				// 16KB body cap: a single interview turn is at most a few KB;
-				// anything larger is abuse or a bug.
+			// Interviews are available to signed-in users within their plan's quota.
+			r.Group(func(r chi.Router) {
+				r.Use(func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+						w.Header().Set("Cache-Control", "private, no-store")
+						next.ServeHTTP(w, req)
+					})
+				})
+				interviewWriteLimit := middleware.SlidingWindowRateLimit(rdb, func(req *http.Request) string {
+					return "interview-write:" + userKeyFn(req)
+				}, 30, time.Minute, true)
 				smallBody := middleware.MaxBodySize(16 << 10) // 16 KB
-				r.With(idem, smallBody).Post("/interviews/start", interviewsHandler.Start)
-				r.With(smallBody).Post("/interviews/{id}/respond", interviewsHandler.Respond)
-				r.With(smallBody).Post("/interviews/{id}/end", interviewsHandler.End)
+				r.With(interviewWriteLimit, smallBody, idem).Post("/interviews/start", interviewsHandler.Start)
+				r.With(interviewWriteLimit, smallBody).Post("/interviews/{id}/respond", interviewsHandler.Respond)
+				r.With(interviewWriteLimit, smallBody).Post("/interviews/{id}/end", interviewsHandler.End)
+				r.Get("/interviews/active", interviewsHandler.Latest)
+				r.Get("/interviews/resume", interviewsHandler.ResumeSummary)
 				r.Get("/interviews/{id}", interviewsHandler.Get)
 				r.Get("/interviews/{id}/transcript", interviewsHandler.Transcript)
 			})
@@ -445,10 +443,11 @@ func main() {
 	}()
 
 	<-quit
-	cancelListener() // stop the pub/sub goroutine before draining HTTP
+	draining.Store(true)
+	defer cancelListener()
 	slog.Info("shutting down server")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 
 	if err := srv.Shutdown(ctx); err != nil {

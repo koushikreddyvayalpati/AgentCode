@@ -62,6 +62,7 @@ func (h *Handler) DailyChallenge(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) Nearby(w http.ResponseWriter, r *http.Request) {
 	claims := auth.ClaimsFromCtx(r.Context())
+	w.Header().Set("Cache-Control", "private, no-store")
 
 	nearby, err := h.svc.GetNearby(r.Context(), claims.UserID)
 	if err != nil {

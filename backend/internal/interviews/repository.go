@@ -12,36 +12,56 @@ import (
 )
 
 var (
-	ErrNotFound              = errors.New("interview session not found")
-	ErrForbidden             = errors.New("access denied")
-	ErrCompleted             = errors.New("interview session already completed")
-	ErrBadProblem            = errors.New("problem not found")
-	ErrInterviewQuotaExceeded = errors.New("monthly interview limit reached — upgrade to Pro for 20 interviews/month")
+	ErrNotFound           = errors.New("interview session not found")
+	ErrForbidden          = errors.New("access denied")
+	ErrCompleted          = errors.New("interview session already completed")
+	ErrBadProblem         = errors.New("problem not found")
+	ErrProblemRequiresPro = errors.New("this interview problem requires a Pro subscription")
 )
 
+type QuestionSummary struct {
+	Slug       string `json:"slug"`
+	Title      string `json:"title"`
+	Difficulty string `json:"difficulty"`
+	Category   string `json:"category"`
+	Type       string `json:"type"`
+}
+
+type ResumeSummary struct {
+	ID            string    `json:"id"`
+	ProblemSlug   string    `json:"problem_slug"`
+	ProblemTitle  string    `json:"problem_title"`
+	StartedAt     time.Time `json:"started_at"`
+	TimeLimitSecs int       `json:"time_limit_secs"`
+}
+
 type Session struct {
-	ID             string          `json:"id"`
-	UserID         string          `json:"user_id"`
-	ProblemID      string          `json:"problem_id"`
-	Mode           string          `json:"mode"`
-	TimeLimitSecs  int             `json:"time_limit_secs"`
-	TimeUsedSecs   *int            `json:"time_used_secs,omitempty"`
-	Transcript     json.RawMessage `json:"transcript"`
-	FinalScore     *int            `json:"final_score,omitempty"`
-	Verdict        *string         `json:"verdict,omitempty"`
-	VerdictReason  *string         `json:"verdict_reason,omitempty"`
+	ID              string          `json:"id"`
+	UserID          string          `json:"user_id"`
+	ProblemID       string          `json:"problem_id"`
+	Mode            string          `json:"mode"`
+	TimeLimitSecs   int             `json:"time_limit_secs"`
+	TimeUsedSecs    *int            `json:"time_used_secs,omitempty"`
+	Transcript      json.RawMessage `json:"transcript"`
+	FinalScore      *int            `json:"final_score,omitempty"`
+	Verdict         *string         `json:"verdict,omitempty"`
+	VerdictReason   *string         `json:"verdict_reason,omitempty"`
 	DimensionScores json.RawMessage `json:"dimension_scores,omitempty"`
-	Completed      bool            `json:"completed"`
-	StartedAt      time.Time       `json:"started_at"`
-	EndedAt        *time.Time      `json:"ended_at,omitempty"`
+	Feedback        json.RawMessage `json:"feedback,omitempty"`
+	Problem         QuestionSummary `json:"problem"`
+	Completed       bool            `json:"completed"`
+	StartedAt       time.Time       `json:"started_at"`
+	EndedAt         *time.Time      `json:"ended_at,omitempty"`
 	// Server-driven phase, persisted across refresh. Frontend uses this as
 	// the canonical phase when re-mounting the page; the local phaseOverride
 	// state is hydrated from this on session load.
-	CurrentPhase   string          `json:"current_phase"`
+	CurrentPhase string `json:"current_phase"`
 	// PhaseEnteredAt is when CurrentPhase began. The client computes exact
 	// phase-elapsed (now − phase_entered_at) so a refresh resumes the phase
 	// clock precisely instead of falling back to the time-ladder estimate.
-	PhaseEnteredAt time.Time       `json:"phase_entered_at"`
+	PhaseEnteredAt time.Time `json:"phase_entered_at"`
+	ProblemSlug    string    `json:"problem_slug"`
+	Processing     bool      `json:"processing"`
 }
 
 type Repository struct {
@@ -52,46 +72,128 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
 }
 
-func (r *Repository) Create(ctx context.Context, userID, problemID, mode string, timeLimitSecs int) (*Session, error) {
+const sessionFields = `id, user_id, problem_id, mode, time_limit_secs, time_used_secs,
+       COALESCE(transcript, '[]'::jsonb), final_score, verdict, verdict_reason, dimension_scores, feedback,
+       completed, started_at, ended_at, current_phase, phase_entered_at,
+       (SELECT jsonb_build_object('slug', slug, 'title', title, 'difficulty', difficulty,
+           'category', category, 'type', problem_type) FROM problems WHERE id = interview_sessions.problem_id),
+       COALESCE(operation_until > clock_timestamp(), false)`
+
+func scanSession(row pgx.Row) (*Session, error) {
 	var s Session
-	err := r.db.QueryRow(ctx, `
-		INSERT INTO interview_sessions (user_id, problem_id, mode, time_limit_secs, transcript)
-		VALUES ($1, $2, $3::interview_mode, $4, '[]'::jsonb)
-		RETURNING id, user_id, problem_id, mode, time_limit_secs, transcript, completed, started_at, current_phase, phase_entered_at
-	`, userID, problemID, mode, timeLimitSecs).Scan(
-		&s.ID, &s.UserID, &s.ProblemID, &s.Mode, &s.TimeLimitSecs, &s.Transcript, &s.Completed, &s.StartedAt, &s.CurrentPhase, &s.PhaseEnteredAt,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create session: %w", err)
+	err := row.Scan(&s.ID, &s.UserID, &s.ProblemID, &s.Mode, &s.TimeLimitSecs, &s.TimeUsedSecs,
+		&s.Transcript, &s.FinalScore, &s.Verdict, &s.VerdictReason, &s.DimensionScores, &s.Feedback,
+		&s.Completed, &s.StartedAt, &s.EndedAt, &s.CurrentPhase, &s.PhaseEnteredAt, &s.Problem, &s.Processing)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
 	}
+	if err != nil {
+		return nil, err
+	}
+	s.ProblemSlug = s.Problem.Slug
 	return &s, nil
 }
 
-func (r *Repository) GetByID(ctx context.Context, id, userID string) (*Session, error) {
-	// Filter by both id AND user_id in SQL — not in Go — for two reasons:
-	//   1. Eliminates a timing side-channel: "not found" and "wrong user" both
-	//      return ErrNoRows, preventing session-ID enumeration via response-time
-	//      differences.
-	//   2. Saves one unnecessary DB row fetch on every unauthorized access attempt.
-	// (Matches the pattern used in submissions/repository.go GetByID)
-	var s Session
-	err := r.db.QueryRow(ctx, `
-		SELECT id, user_id, problem_id, mode, time_limit_secs, time_used_secs,
-		       transcript, final_score, verdict, verdict_reason, dimension_scores,
-		       completed, started_at, ended_at, current_phase, phase_entered_at
-		FROM interview_sessions WHERE id = $1 AND user_id = $2
-	`, id, userID).Scan(
-		&s.ID, &s.UserID, &s.ProblemID, &s.Mode, &s.TimeLimitSecs, &s.TimeUsedSecs,
-		&s.Transcript, &s.FinalScore, &s.Verdict, &s.VerdictReason, &s.DimensionScores,
-		&s.Completed, &s.StartedAt, &s.EndedAt, &s.CurrentPhase, &s.PhaseEnteredAt,
-	)
+// CreateOrResume serializes starts for the account. The monthly count and the
+// new session are recorded in the same transaction on the primary.
+func (r *Repository) CreateOrResume(ctx context.Context, userID, problemID, mode string, timeLimitSecs int, transcript json.RawMessage, interviewLimit func(tier string) (int, error)) (*Session, bool, error) {
+	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, fmt.Errorf("get session: %w", err)
+		return nil, false, err
 	}
-	return &s, nil
+	defer tx.Rollback(ctx)
+	var tier string
+	if err := tx.QueryRow(ctx, `SELECT tier FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&tier); err != nil {
+		return nil, false, err
+	}
+	sess, err := scanSession(tx.QueryRow(ctx, `SELECT `+sessionFields+`
+		FROM interview_sessions WHERE user_id = $1 AND problem_id = $2
+		ORDER BY started_at DESC, id DESC LIMIT 1`, userID, problemID))
+	if err == nil && !sess.Completed && time.Since(sess.StartedAt) < time.Duration(sess.TimeLimitSecs)*time.Second {
+		return sess, false, nil
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, false, err
+	}
+	limit, err := interviewLimit(tier)
+	if err != nil {
+		return nil, false, err
+	}
+	var used int
+	var startedAt time.Time
+	if err := tx.QueryRow(ctx, `WITH started AS (SELECT clock_timestamp() AS at)
+		SELECT at, (SELECT COUNT(*) FROM interview_sessions WHERE user_id = $1
+		AND started_at >= date_trunc('month', at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+		FROM started`, userID).Scan(&startedAt, &used); err != nil {
+		return nil, false, err
+	}
+	if used >= limit {
+		return nil, false, &InterviewQuotaExceeded{Limit: limit}
+	}
+	sess, err = scanSession(tx.QueryRow(ctx, `
+		INSERT INTO interview_sessions (user_id, problem_id, mode, time_limit_secs, transcript, started_at, phase_entered_at)
+		VALUES ($1, $2, $3::interview_mode, $4, $5::jsonb, $6, $6)
+		RETURNING `+sessionFields, userID, problemID, mode, timeLimitSecs, string(transcript), startedAt))
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, err
+	}
+	return sess, true, nil
+}
+
+func (r *Repository) GetByID(ctx context.Context, id, userID string) (*Session, error) {
+	return scanSession(r.db.QueryRow(ctx, `SELECT `+sessionFields+`
+		FROM interview_sessions WHERE id = $1 AND user_id = $2`, id, userID))
+}
+
+func (r *Repository) ResumeSummary(ctx context.Context, userID string) (*ResumeSummary, error) {
+	var summary ResumeSummary
+	err := r.db.QueryRow(ctx, `SELECT s.id, p.slug, p.title, s.started_at, s.time_limit_secs
+		FROM (SELECT id, problem_id, started_at, time_limit_secs FROM interview_sessions
+			WHERE user_id = $1 AND NOT completed ORDER BY started_at DESC, id DESC LIMIT 1) s
+		JOIN problems p ON p.id = s.problem_id`, userID).Scan(&summary.ID, &summary.ProblemSlug, &summary.ProblemTitle,
+		&summary.StartedAt, &summary.TimeLimitSecs)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &summary, nil
+}
+
+func (r *Repository) GetLatest(ctx context.Context, userID, slug string) (*Session, error) {
+	if slug == "" {
+		return scanSession(r.db.QueryRow(ctx, `SELECT `+sessionFields+`
+			FROM interview_sessions WHERE user_id = $1 AND NOT completed
+			ORDER BY started_at DESC, id DESC LIMIT 1`, userID))
+	}
+	return scanSession(r.db.QueryRow(ctx, `SELECT `+sessionFields+`
+		FROM interview_sessions WHERE user_id = $1 AND problem_id = (SELECT id FROM problems WHERE slug = $2)
+		ORDER BY started_at DESC, id DESC LIMIT 1`, userID, slug))
+}
+
+// ClaimOperation grants a bounded lease for a turn or verdict. Every write
+// verifies this lease, so a paused or partitioned pod cannot publish stale work.
+func (r *Repository) ClaimOperation(ctx context.Context, id, userID string, leaseSeconds int) (string, error) {
+	var operationID string
+	err := r.db.QueryRow(ctx, `UPDATE interview_sessions
+		SET operation_id = gen_random_uuid(), operation_until = clock_timestamp() + $3 * INTERVAL '1 second'
+		WHERE id = $1 AND user_id = $2 AND NOT completed
+		  AND (operation_until IS NULL OR operation_until <= clock_timestamp())
+		RETURNING operation_id`, id, userID, leaseSeconds).Scan(&operationID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrSessionBusy
+	}
+	return operationID, err
+}
+
+func (r *Repository) ReleaseOperation(ctx context.Context, id, operationID string) error {
+	_, err := r.db.Exec(ctx, `UPDATE interview_sessions SET operation_id = NULL, operation_until = NULL
+		WHERE id = $1 AND operation_id = $2`, id, operationID)
+	return err
 }
 
 type TranscriptEntry struct {
@@ -103,7 +205,8 @@ type TranscriptEntry struct {
 	// verdict generator to apply a calibrated penalty so practice-mode help
 	// is reflected on the score the user sees. omitempty keeps existing
 	// transcripts (no flag) byte-compatible.
-	IsNudge bool `json:"is_nudge,omitempty"`
+	IsNudge bool   `json:"is_nudge,omitempty"`
+	TurnID  string `json:"turn_id,omitempty"`
 }
 
 // transcriptHardCap bounds the stored transcript so a single user can't
@@ -114,36 +217,25 @@ type TranscriptEntry struct {
 // so trimming here doesn't change model behaviour.
 const transcriptHardCap = 200
 
-func (r *Repository) AppendTranscript(ctx context.Context, id string, entry TranscriptEntry) error {
-	b, err := json.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("marshal transcript entry: %w", err)
-	}
-	// Append AND trim in a single SQL statement. The trim path only fires
-	// when the array would exceed cap; otherwise it's a no-op append.
-	// Guard against appending to a finalized session.
-	tag, err := r.db.Exec(ctx, `
-		UPDATE interview_sessions
-		SET transcript = CASE
-			WHEN jsonb_array_length(transcript) + 1 <= $3 THEN
-				transcript || $2::jsonb
-			ELSE
-				-- Keep last (cap - 1) entries + the new one
-				(SELECT jsonb_agg(elem)
-				 FROM (
-					SELECT elem FROM jsonb_array_elements(transcript) elem
-					OFFSET (jsonb_array_length(transcript) - $3 + 1)
-				 ) sub) || $2::jsonb
-			END
-		WHERE id = $1 AND completed = false
-	`, id, fmt.Sprintf("[%s]", b), transcriptHardCap)
+// CommitTurn records both turns and the phase together, only for the current lease.
+func (r *Repository) CommitTurn(ctx context.Context, id, operationID string, entries []TranscriptEntry, phase string) error {
+	transcript, err := json.Marshal(entries)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrCompleted
+	tag, err := r.db.Exec(ctx, `UPDATE interview_sessions
+		SET transcript = (SELECT jsonb_agg(entry ORDER BY ord) FROM (
+			SELECT entry, ord FROM jsonb_array_elements(COALESCE(transcript, '[]'::jsonb) || $3::jsonb)
+			WITH ORDINALITY AS items(entry, ord) ORDER BY ord DESC LIMIT $5
+		) recent),
+		phase_entered_at = CASE WHEN current_phase <> $4 THEN clock_timestamp() ELSE phase_entered_at END,
+		current_phase = $4, operation_id = NULL, operation_until = NULL
+		WHERE id = $1 AND operation_id = $2 AND operation_until > clock_timestamp() AND NOT completed`,
+		id, operationID, string(transcript), phase, transcriptHardCap)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrSessionBusy
 	}
-	return nil
+	return err
 }
 
 // GetUserTier returns the tier ("free"|"pro"|...) for a user, defaulting to
@@ -188,50 +280,36 @@ func (r *Repository) GetUsernameByID(ctx context.Context, userID string) (string
 	return username, nil
 }
 
-// UpdatePhase persists the current phase on the session row. Called whenever
-// a phase advance fires (tool or fallback) so a browser refresh or alternate
-// tab sees the up-to-date phase.
-//
-// phase_entered_at is reset to NOW() ONLY when the phase actually changes
-// (guarded by `current_phase IS DISTINCT FROM $2`). This matters because a
-// turn can re-assert the same phase — without the guard, every turn would
-// reset the phase clock and the client's phase-elapsed would never advance.
-// IS DISTINCT FROM (not <>) so a NULL legacy value still triggers the update.
-func (r *Repository) UpdatePhase(ctx context.Context, id, phase string) error {
-	_, err := r.db.Exec(ctx, `
-		UPDATE interview_sessions
-		SET current_phase    = $2,
-		    phase_entered_at  = CASE
-		                          WHEN current_phase IS DISTINCT FROM $2 THEN NOW()
-		                          ELSE phase_entered_at
-		                        END
-		WHERE id = $1 AND completed = false
-	`, id, phase)
-	return err
-}
-
-func (r *Repository) Finalize(ctx context.Context, id string, score int, verdict, reason string, dimensions json.RawMessage, timeUsedSecs int) error {
-	_, err := r.db.Exec(ctx, `
+func (r *Repository) Finalize(ctx context.Context, id, operationID string, score int, verdict, reason string, dimensions, feedback json.RawMessage, timeUsedSecs int) error {
+	tag, err := r.db.Exec(ctx, `
 		UPDATE interview_sessions SET
-			final_score      = $2,
-			verdict          = $3::interview_verdict,
-			verdict_reason   = $4,
-			dimension_scores = $5::jsonb,
-			time_used_secs   = $6,
+			final_score      = $3,
+			verdict          = $4::interview_verdict,
+			verdict_reason   = $5,
+			dimension_scores = $6::jsonb,
+			feedback         = NULLIF($7::jsonb, 'null'::jsonb),
+			time_used_secs   = $8,
 			completed        = true,
-			ended_at         = NOW()
-		WHERE id = $1
-	`, id, score, verdict, reason, string(dimensions), timeUsedSecs)
+			ended_at         = clock_timestamp(),
+			operation_id     = NULL,
+			operation_until  = NULL
+		WHERE id = $1 AND operation_id = $2 AND operation_until > clock_timestamp() AND NOT completed
+	`, id, operationID, score, verdict, reason, string(dimensions), string(feedback), timeUsedSecs)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrSessionBusy
+	}
 	return err
 }
 
 // ProblemContext holds everything the interviewer needs to conduct a
 // rubric-aligned, problem-type-aware session.
 type ProblemContext struct {
-	Title       string
-	Description string
-	ProblemType string // build | debug | optimize | design
-	Rubric      json.RawMessage
+	Title        string
+	Description  string
+	ProblemType  string // build | debug | optimize | design
+	Rubric       json.RawMessage
+	TierRequired string
+	Active       bool
 }
 
 // Getter methods satisfy the claude.ProblemContext interface, keeping the
@@ -244,9 +322,9 @@ func (pc *ProblemContext) GetRubric() json.RawMessage { return pc.Rubric }
 func (r *Repository) GetProblemContext(ctx context.Context, problemID string) (*ProblemContext, error) {
 	var pc ProblemContext
 	err := r.db.QueryRow(ctx, `
-		SELECT title, description, problem_type, COALESCE(eval_rubric, '[]'::jsonb)
+		SELECT title, description, problem_type, COALESCE(eval_rubric, '[]'::jsonb), tier_required, is_active
 		FROM problems WHERE id = $1
-	`, problemID).Scan(&pc.Title, &pc.Description, &pc.ProblemType, &pc.Rubric)
+	`, problemID).Scan(&pc.Title, &pc.Description, &pc.ProblemType, &pc.Rubric, &pc.TierRequired, &pc.Active)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrBadProblem

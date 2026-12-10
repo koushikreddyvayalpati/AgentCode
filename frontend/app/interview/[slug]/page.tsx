@@ -1,10 +1,12 @@
 'use client'
 
-import React, { useState, useCallback, useRef, useEffect, Fragment, use } from 'react'
+import React, { useState, useCallback, useRef, useEffect, use } from 'react'
 import { useSession } from 'next-auth/react'
 import dynamic from 'next/dynamic'
-import { interviews, problems, sandbox, type InterviewSession, type TranscriptEntry, type Problem } from '@/lib/api'
-import { fetchSSE, SSEConnectError, SSEDropError } from '@/lib/sse'
+import Link from 'next/link'
+import { useRouter } from 'next/navigation'
+import { APIError, interviews, problems, sandbox, TRACK_CATEGORIES, type InterviewSession, type TranscriptEntry, type Problem } from '@/lib/api'
+import { fetchSSE, SSEDropError } from '@/lib/sse'
 import VerdictCard from '@/components/interview/VerdictCard'
 import InterviewAvatar from '@/components/interview/InterviewAvatar'
 import UserCameraTile from '@/components/interview/UserCameraTile'
@@ -14,6 +16,7 @@ import { useSpeechRecognition } from '@/hooks/useSpeechRecognition'
 import { useSpeechSynthesis } from '@/hooks/useSpeechSynthesis'
 import { useInterviewTimer, PHASES, formatTime } from '@/hooks/useInterviewTimer'
 
+const ProblemMarkdown = dynamic(() => import('@/components/markdown/ProblemMarkdown'))
 const MonacoEditor = dynamic(() => import('@monaco-editor/react'), { ssr: false })
 
 // Languages available in the E2B sandbox.
@@ -35,23 +38,6 @@ const CODE_LANGS = [
 // Next 15+: params is a Promise even in client components. Unwrapped below
 // with React's use() hook.
 interface Props { params: Promise<{ slug: string }> }
-
-// ── Inline markdown renderer ────────────────────────────────────────────────
-function InlineTokens({ text }: { text: string }) {
-  return (
-    <>
-      {text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*)/g).map((tok, ti) => {
-        if (tok.startsWith('**') && tok.endsWith('**'))
-          return <strong key={ti} className="font-semibold text-[var(--black)]">{tok.slice(2, -2)}</strong>
-        if (tok.startsWith('`') && tok.endsWith('`'))
-          return <code key={ti} className="bg-[var(--surface-2)] border border-[var(--border)] px-1 py-px rounded-sm text-[0.85em]">{tok.slice(1, -1)}</code>
-        if (tok.startsWith('*') && tok.endsWith('*'))
-          return <em key={ti}>{tok.slice(1, -1)}</em>
-        return <Fragment key={ti}>{tok}</Fragment>
-      })}
-    </>
-  )
-}
 
 /**
  * Decode the `exp` claim from a JWT without verifying the signature.
@@ -81,58 +67,6 @@ function jwtExp(token: string | undefined): number | null {
   } catch {
     return null
   }
-}
-
-function MarkdownText({ text }: { text: string }) {
-  const lines = text.split('\n')
-  const nodes: React.ReactNode[] = []
-  let i = 0
-  while (i < lines.length) {
-    const line = lines[i]
-    // H2/H3 headings
-    if (line.startsWith('## ')) {
-      nodes.push(
-        <p key={i} className="text-[10px] font-bold text-[var(--black)] uppercase tracking-widest mt-3 mb-1 first:mt-0">
-          {line.slice(3)}
-        </p>
-      )
-    } else if (line.startsWith('### ')) {
-      nodes.push(
-        <p key={i} className="text-[10px] font-semibold text-[var(--text)] mt-2 mb-0.5">
-          {line.slice(4)}
-        </p>
-      )
-    // Bullet list items (- or *)
-    } else if (/^[-*] /.test(line)) {
-      nodes.push(
-        <div key={i} className="flex items-start gap-2 my-0.5">
-          <span className="text-[var(--text-3)] shrink-0 mt-px">–</span>
-          <span><InlineTokens text={line.slice(2)} /></span>
-        </div>
-      )
-    // Numbered list items
-    } else if (/^\d+\. /.test(line)) {
-      const num = line.match(/^(\d+)\. /)?.[1] ?? ''
-      nodes.push(
-        <div key={i} className="flex items-start gap-2 my-0.5">
-          <span className="text-[var(--text-3)] tabular-nums shrink-0 w-4 text-right">{num}.</span>
-          <span><InlineTokens text={line.replace(/^\d+\. /, '')} /></span>
-        </div>
-      )
-    // Blank line → spacer
-    } else if (line.trim() === '') {
-      nodes.push(<div key={i} className="h-1.5" />)
-    // Normal text
-    } else {
-      nodes.push(
-        <p key={i} className="leading-relaxed">
-          <InlineTokens text={line} />
-        </p>
-      )
-    }
-    i++
-  }
-  return <>{nodes}</>
 }
 
 // ── Persona ─────────────────────────────────────────────────────────────────
@@ -171,16 +105,40 @@ export default function InterviewPage({ params }: Props) {
   // which is instant for params, then `slug` is a plain string usable
   // synchronously throughout the component.
   const { slug } = use(params)
-  const { data: session, update: refreshSession } = useSession()
+  return <InterviewWorkspace key={slug} slug={slug} />
+}
+
+type PendingTurn = { id: string; text: string; isNudge: boolean }
+
+function InterviewWorkspace({ slug }: { slug: string }) {
+  const router = useRouter()
+  const { data: session, status: authStatus, update: refreshSession } = useSession()
+  const accessToken = session?.accessToken
+  const ownerID = session?.user?.id
+  const tokenRef = useRef(accessToken)
+  useEffect(() => { tokenRef.current = accessToken }, [accessToken])
+  const [resumeStatus, setResumeStatus] = useState<'checking' | 'ready' | 'failed'>('checking')
+  const [resumeAttempt, setResumeAttempt] = useState(0)
+  const [pendingTurn, setPendingTurn] = useState<PendingTurn | null>(null)
+  const [draftReadyKey, setDraftReadyKey] = useState<string | null>(null)
+  const [needsSync, setNeedsSync] = useState(false)
+  const [endError, setEndError] = useState<string | null>(null)
+  const hasToken = Boolean(accessToken)
+  const getAccessToken = useCallback(async (token: string) => {
+    const expires = jwtExp(token)
+    if (expires === null || Date.now() + 90_000 < expires) return token
+    const refreshed = await refreshSession()
+    return refreshed?.accessToken ?? token
+  }, [refreshSession])
+  const hasPro = session?.user?.tier === 'pro' || session?.user?.tier === 'team'
   const [interview, setInterview]     = useState<InterviewSession | null>(null)
   const [problem,   setProblem]       = useState<Problem | null>(null)
   // stage: idle → loading problem → reading → starting session → active
   const [stage, setStage]             = useState<'idle' | 'reading' | 'starting' | 'active'>('idle')
-  const [loadingProblem, setLoadingProblem] = useState(false)
   const [message,   setMessage]       = useState('')
   const [isStreaming, setIsStreaming] = useState(false)
   const [streamText,  setStreamText] = useState('')
-  const chatEndRef  = useRef<HTMLDivElement>(null)
+  const conversationRef  = useRef<HTMLDivElement>(null)
 
   // Solution editor state
   const [editorMode, setEditorMode]   = useState<'text' | 'code'>('text')
@@ -202,31 +160,9 @@ export default function InterviewPage({ params }: Props) {
   const [trainingMode, setTrainingMode] = useState<'interview' | 'practice'>('interview')
   // Count of nudges used this session — surfaced on the End screen so users
   // can see *how much* of their score was assisted.
-  const [nudgesUsed, setNudgesUsed] = useState(0)
-  // Rubric coverage tracker (UNIQUE: live skill-axis chip). Each rubric axis
-  // starts un-touched; a server response with `axes_touched` flips them to
-  // covered. Backend can populate this; for now we infer client-side from
-  // keyword heuristics over the user's text.
-  //
-  // Persisted to localStorage keyed by interview id so a browser refresh
-  // doesn't blank the chips mid-session. This is a pure pacing hint (server
-  // scoring is authoritative), so localStorage is the right tier — no need to
-  // round-trip a heuristic to the DB. `coverageHydratedRef` gates the save
-  // effect so the initial empty Set doesn't clobber a stored value before the
-  // hydrate effect has run.
+  const nudgesUsed = interview?.transcript?.filter(turn => turn.is_nudge && turn.role === 'user').length ?? 0
+  // Pacing hints derived from committed answers. The server owns grading.
   const [axesTouched, setAxesTouched] = useState<Set<string>>(new Set())
-  const coverageHydratedRef = useRef(false)
-
-  // Server-driven phase override. When the interviewer calls advance_phase
-  // the SSE handler sets this; useInterviewTimer below picks it up so the
-  // pipeline dots, phase label, and phase-instruction sent on the next turn
-  // all reflect Claude's decision rather than waiting for the timer to roll.
-  const [phaseOverride, setPhaseOverride] = useState<string | null>(null)
-  // When the current phase began (ISO8601). Hydrated from the persisted
-  // phase_entered_at on mount and bumped to "now" each time a phase_change
-  // SSE event fires, so the phase clock is exact both live and after a
-  // refresh. Drives useInterviewTimer's phase-elapsed computation.
-  const [phaseEnteredAt, setPhaseEnteredAt] = useState<string | null>(null)
 
   // Send-error banner. Set when an SSE turn fails after the optimistic user
   // message was appended; cleared when the user retries or starts another turn.
@@ -282,7 +218,8 @@ export default function InterviewPage({ params }: Props) {
     // Instant scroll while streaming: smooth-scroll animations queue per
     // update and fight each other at frame rate, lagging behind the text.
     // Smooth only for discrete events (a full message landing).
-    chatEndRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' })
+    const conversation = conversationRef.current
+    conversation?.scrollTo({ top: conversation.scrollHeight, behavior: isStreaming ? 'auto' : 'smooth' })
   }, [interview?.transcript, streamText, isStreaming])
 
   const tts = useSpeechSynthesis()
@@ -295,222 +232,159 @@ export default function InterviewPage({ params }: Props) {
   const timer = useInterviewTimer(
     interview?.started_at ?? null,
     interview?.time_limit_secs ?? 2700,
-    phaseOverride,
-    phaseEnteredAt,
+    interview?.current_phase,
+    interview?.phase_entered_at,
   )
 
 
-  // Send message to backend, including current phase context
-  // sendWithText accepts an optional `isNudge` flag. When set, the request
-  // body marks the turn as a hint-request so the backend can: (1) augment
-  // the system prompt to make the interviewer give a Socratic nudge instead
-  // of grading, and (2) record the nudge for verdict-time penalty.
+  const sessionID = interview?.id
+  const draftKey = ownerID && sessionID ? `agentcode:interview-draft:${ownerID}:${sessionID}` : null
+
+  useEffect(() => {
+    if (!draftKey) return
+    setPendingTurn(null)
+    setMessage('')
+    setCodeValue('')
+    setEditorMode('text')
+    try {
+      const raw = sessionStorage.getItem(draftKey)
+      if (raw) {
+        const draft = JSON.parse(raw)
+        if (typeof draft.message === 'string') setMessage(draft.message)
+        if (typeof draft.code === 'string') setCodeValue(draft.code)
+        if (draft.mode === 'code') setEditorMode('code')
+        if (CODE_LANGS.some(language => language.id === draft.language)) setCodeLang(draft.language)
+        if (draft.pending && typeof draft.pending.id === 'string' && typeof draft.pending.text === 'string') {
+          setPendingTurn(draft.pending)
+        }
+      }
+    } catch { /* drafts are best effort */ }
+    setDraftReadyKey(draftKey)
+  }, [draftKey])
+
+  useEffect(() => {
+    if (!draftKey || draftReadyKey !== draftKey) return
+    try {
+      if (interview?.completed) sessionStorage.removeItem(draftKey)
+      else sessionStorage.setItem(draftKey, JSON.stringify({ message, code: codeValue, mode: editorMode, language: codeLang, pending: pendingTurn }))
+    } catch { /* storage can be unavailable */ }
+  }, [draftKey, draftReadyKey, interview?.completed, message, codeValue, editorMode, codeLang, pendingTurn])
+
+  const committedTurn = pendingTurn && interview?.transcript?.some(turn => turn.turn_id === pendingTurn.id)
+  useEffect(() => {
+    if (!committedTurn || !pendingTurn) return
+    setMessage(value => value.trim() === pendingTurn.text ? '' : value)
+    setCodeValue(value => value.trim() === pendingTurn.text ? '' : value)
+    setPendingTurn(null)
+    setSendError(null)
+  }, [committedTurn, pendingTurn])
+
+  const syncInterview = useCallback(async (id: string, token: string, signal?: AbortSignal) => {
+    const current = await interviews.get(id, token, signal)
+    if (!signal?.aborted) setInterview(current)
+    return current
+  }, [])
+
+  const processing = Boolean(interview?.processing || needsSync)
+  useEffect(() => {
+    if (!processing || !sessionID || !hasToken || isStreaming) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    async function poll() {
+      const token = tokenRef.current
+      if (!token || controller.signal.aborted) return
+      try {
+        const latest = await syncInterview(sessionID!, token, controller.signal)
+        if (!latest.processing) {
+          setNeedsSync(false)
+          return
+        }
+      } catch { /* retry read-only recovery while this session is open */ }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 2500)
+    }
+    timer = setTimeout(poll, 1500)
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [processing, sessionID, hasToken, isStreaming, syncInterview])
+
   const sendWithText = useCallback(async (text: string, isNudge = false) => {
     const userMsg = text.trim()
-    if (!session?.accessToken || !interview || !userMsg || isStreaming) return
+    if (!accessToken || !sessionID || !userMsg || sendAbortRef.current || processing || timer.totalRemaining === 0) return
 
-    // Immediate-end intent. If the candidate clearly wants OUT — not just
-    // wants to advance phase — surface the End confirmation modal instead
-    // of sending to Claude. Cheaper, faster, and avoids the "I keep saying
-    // wrap up and Claude keeps drilling" failure mode.
-    const lc = userMsg.toLowerCase()
-    const endPhrases = [
-      'end the interview', 'end this interview', "i'm gonna end",
-      'i wanna end', 'i want to end', "let's end the interview",
-      'end it now', 'stop the interview', 'i quit the interview',
-    ]
-    if (endPhrases.some(p => lc.includes(p))) {
+    // Restrict the convenience command to explicit requests so quoted text
+    // or code containing the phrase is still sent as an interview answer.
+    if (/^(?:please )?(?:end (?:the|this) interview|stop the interview)[.!]?$/i.test(userMsg)) {
       setConfirmEndOpen(true)
       return
     }
 
-    // Live rubric tracker (UNIQUE): infer which rubric axes the user has
-    // touched in this turn from keyword heuristics over the rubric criteria.
-    // Server-side scoring is the authoritative number — this is purely for
-    // mid-interview pacing feedback ("you haven't talked about detection yet").
-    if (problem?.eval_rubric) {
-      setAxesTouched(prev => {
-        const next = new Set(prev)
-        const lc = userMsg.toLowerCase()
-        for (const r of problem.eval_rubric ?? []) {
-          const c = r.criterion.toLowerCase()
-          // First word of the criterion is usually distinctive ("detection",
-          // "safeguard", "fix"). Match liberally — false positives are fine
-          // because this is just an "axes touched" indicator, not a score.
-          const firstToken = c.split(/[\s_-]/).find(w => w.length > 3)
-          if (firstToken && lc.includes(firstToken)) next.add(r.criterion)
-        }
-        return next
-      })
-    }
-
-    setMessage('')
+    const attempt = pendingTurn?.text === userMsg && pendingTurn.isNudge === isNudge
+      ? pendingTurn
+      : { id: crypto.randomUUID(), text: userMsg, isNudge }
+    const controller = new AbortController()
+    sendAbortRef.current = controller
+    setPendingTurn(attempt)
     setIsStreaming(true)
     setStreamText('')
     setSendError(null)
     tts.cancel()
+    streamAccRef.current = ''
 
-    const userEntry = { role: 'user' as const, content: userMsg, ts: new Date().toISOString() }
-    setInterview(prev => prev ? {
-      ...prev,
-      transcript: [...(prev.transcript || []), userEntry],
-    } : prev)
-
-    // AbortController so unmounting cancels the SSE stream and prevents
-    // setState calls on an unmounted component.
-    const controller = new AbortController()
-    sendAbortRef.current = controller
-
-    // Refresh the NextAuth session ONLY when the JWT is close to expiry.
-    //
-    // Why not unconditionally: NextAuth's update() round-trips through the
-    // server (~50-200ms) every time we call it, even when no actual refresh
-    // is needed. At 1 send/8s during voice mode that's >1s/min of pure
-    // wasted latency. By peeking at the JWT's `exp` claim client-side we
-    // can skip the call entirely for ~14 of every 15 minutes.
-    //
-    // The 90-second buffer mirrors NextAuth's own REFRESH_BUFFER_MS in
-    // lib/auth.ts — we trigger the refresh *just before* the server-side
-    // callback would have refreshed anyway, so the result is a single
-    // network round-trip rather than two (peek + refresh).
-    //
-    // Fails open: any parse failure or expired-can't-decode token still
-    // proceeds with whatever token we have. The backend's 401 then surfaces
-    // as the existing SSEConnectError("invalid or expired token") path,
-    // which the user can recover from with a page refresh.
-    let token = session.accessToken
-    const exp = jwtExp(token)
-    const REFRESH_BUFFER_MS = 90_000
-    if (exp !== null && Date.now() + REFRESH_BUFFER_MS >= exp) {
-      try {
-        const refreshed = await refreshSession()
-        if (refreshed?.accessToken) token = refreshed.accessToken
-      } catch { /* keep existing token; backend will surface 401 if truly dead */ }
-    }
-
-    let acc = ''
+    let token = accessToken
     try {
+      token = await getAccessToken(token)
+      let done = false
+      let streamError: string | undefined
+      const onChunk = (chunk: string) => {
+        streamAccRef.current += chunk
+        if (streamRafRef.current == null) {
+          streamRafRef.current = requestAnimationFrame(() => {
+            streamRafRef.current = null
+            setStreamText(streamAccRef.current)
+          })
+        }
+        if (hasPro) tts.speakChunk(chunk.replace(/[–—]\s*/g, '. '))
+      }
       await fetchSSE(
-        `/api/v1/interviews/${interview.id}/respond`,
-        token,
-        (chunk) => {
-          // Defence-in-depth against em dashes in the interviewer's voice.
-          // The system prompt forbids them, but Claude occasionally slips
-          // one in; strip here so neither the rendered text nor the TTS
-          // hears a stray "—". Replace with a period+space so prosody and
-          // sentence-boundary chunking in the TTS hook still segment right.
-          const cleaned = chunk.replace(/[–—]\s*/g, '. ')
-          acc += cleaned
-          // Display flush is rAF-batched (≤1 re-render per frame). TTS gets
-          // every chunk immediately — sentence buffering needs real cadence.
-          streamAccRef.current = acc
-          if (streamRafRef.current == null) {
-            streamRafRef.current = requestAnimationFrame(() => {
-              streamRafRef.current = null
-              setStreamText(streamAccRef.current)
-            })
-          }
-          // Real-time speech: feed each chunk to TTS as it arrives. The hook
-          // buffers until a sentence terminator, then speaks. User starts
-          // hearing the answer ~1s after stream begins, not 8s later.
-          tts.speakChunk(cleaned)
-        },
-        () => {
-          const aiEntry = { role: 'interviewer' as const, content: acc, ts: new Date().toISOString() }
-          setInterview(prev => prev ? {
-            ...prev,
-            transcript: [...(prev.transcript || []), aiEntry],
-          } : prev)
-          cancelStreamFlush()
-          setStreamText('')
-          setIsStreaming(false)
-          // Speak any trailing partial sentence; the hook handles state→idle
-          // once the speech queue drains, so the avatar pulses for the full
-          // duration of the audio.
-          tts.flushSpeak()
-        },
-        {
-          message:      userMsg,
-          phase:        timerRef.current.phaseId,
-          elapsed_secs: timerRef.current.totalElapsed,
-          is_nudge:     isNudge,
-        },
-        controller.signal,
-        // Named events: phase_change fires when the interviewer's
-        // advance_phase tool call succeeds server-side, or when the
-        // server-side keyword fallback detects an explicit advance request.
-        // error fires for token-cap exhaustion, busy session, upstream
-        // Claude failures — surface to the user instead of silently
-        // committing an empty assistant message.
+        `/api/v1/interviews/${sessionID}/respond`, token, onChunk, () => { done = true },
+        { message: userMsg, turn_id: attempt.id, is_nudge: isNudge }, controller.signal,
         (name, data) => {
-          if (name === 'phase_change') {
-            try {
-              const payload = JSON.parse(data) as { to: string; reason?: string }
-              setPhaseOverride(payload.to)
-              // The advance just happened — reset the phase clock to now so
-              // the "phase remaining" budget restarts from this moment. The
-              // server's UpdatePhase sets phase_entered_at=NOW() in the same
-              // turn, so this matches what a subsequent refresh would load.
-              setPhaseEnteredAt(new Date().toISOString())
-            } catch { /* malformed event — ignore */ }
+          if (name === 'delta') {
+            const chunk = JSON.parse(data)
+            if (typeof chunk === 'string') onChunk(chunk)
           } else if (name === 'error') {
-            acc = '' // suppress empty assistant entry commit in onDone
-            streamAccRef.current = ''
-            cancelStreamFlush()
-            setStreamText('')
-            setIsStreaming(false)
-            setSendError(`Interviewer: ${data}`)
-            tts.cancel()
-            controller.abort()
+            streamError = data
           }
         },
       )
+      if (streamError) throw new Error(streamError)
+      if (!done) throw new SSEDropError('The reply did not finish.')
+      if (hasPro) tts.flushSpeak()
+      await syncInterview(sessionID, token, controller.signal)
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return // unmount, no UI update needed
-      console.error(err)
-      // Revert the optimistic user-message append so the transcript doesn't
-      // show an orphaned user turn with no interviewer response.
-      setInterview(prev => prev ? {
-        ...prev,
-        transcript: (prev.transcript || []).filter(t => t !== userEntry),
-      } : prev)
-      setMessage(userMsg) // restore input so user can retry
-      // Distinguish error classes so the banner gives an actionable message
-      // instead of a generic "Send failed". Mid-stream drops are NOT
-      // auto-retried — the server-side turn may have partially committed.
-      if (err instanceof SSEDropError) {
-        setSendError('Connection lost mid-response. Your message was sent. Wait a moment, then retry.')
-      } else if (err instanceof SSEConnectError) {
-        setSendError(`Could not reach the interviewer: ${err.message}`)
-      } else {
-        setSendError('Send failed. Please try again.')
-      }
-      setIsStreaming(false)
-      cancelStreamFlush()
-      setStreamText('')
+      if (controller.signal.aborted) return
       tts.cancel()
+      setNeedsSync(true)
+      setSendError(err instanceof SSEDropError
+        ? 'Connection interrupted. Checking what was saved before you retry.'
+        : err instanceof Error ? err.message : 'Could not send your answer.')
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsStreaming(false)
+        cancelStreamFlush()
+        setStreamText('')
+      }
+      sendAbortRef.current = null
     }
-  }, [session, interview, isStreaming, tts, problem, refreshSession, cancelStreamFlush])
+  }, [accessToken, sessionID, processing, timer.totalRemaining, pendingTurn, tts, getAccessToken, hasPro, syncInterview, cancelStreamFlush])
 
-  // requestNudge — UNIQUE: stuck-mode hint, available only in 'practice' mode.
-  // Sends a hint-request as a normal turn so the interviewer reads it as such.
-  // Increments nudgesUsed so the End screen can disclose "you took N nudges"
-  // and explain how the verdict accounts for it. The cost is intentional —
-  // we don't want practice mode to feel free.
   const requestNudge = useCallback(() => {
-    if (trainingMode !== 'practice' || isStreaming) return
-    setNudgesUsed(n => n + 1)
-    // Pass isNudge=true so the backend tags this transcript turn and biases
-    // the interviewer prompt into mentor-mode for this single response.
-    sendWithText(
-      "I'm a bit stuck. Could you give me a small nudge in the right direction, without giving away the answer?",
-      true,
-    )
-  }, [trainingMode, isStreaming, sendWithText])
+    if (trainingMode !== 'practice') return
+    void sendWithText("I'm a bit stuck. Could you give me a small nudge in the right direction, without giving away the answer?", true)
+  }, [trainingMode, sendWithText])
 
   const sr = useSpeechRecognition({
     onTranscript:      (text) => { setEditorMode('text'); setMessage(text) },
-    onFinalTranscript: (text) => { setMessage(''); sendWithText(text) },
+    onFinalTranscript: (text) => { void sendWithText(text) },
     silenceMs: 2500,
   })
 
@@ -535,52 +409,14 @@ export default function InterviewPage({ params }: Props) {
     catch { /* private browsing */ }
   }, [])
 
-  // Hydrate phase state from the server-persisted session on load. Prevents
-  // a browser refresh from "rewinding" the interview to the time-based phase
-  // (the desync bug) and restores the exact phase clock via phase_entered_at.
-  // Keyed on interview.id so it only re-runs when a different session loads,
-  // not on every transcript append.
   useEffect(() => {
-    if (!interview?.id) return
-    // current_phase is authoritative even when it's 'clarification' — a long
-    // clarification phase must not be overridden by the time-ladder. Setting
-    // the override unconditionally (not just for non-clarification) is the
-    // fix for the slow-conversation desync.
-    if (interview.current_phase) {
-      setPhaseOverride(interview.current_phase)
-    }
-    if (interview.phase_entered_at) {
-      setPhaseEnteredAt(interview.phase_entered_at)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [interview?.id])
-
-  // Hydrate the coverage tracker from localStorage on session load, so a
-  // refresh restores which rubric axes the candidate has already touched.
-  useEffect(() => {
-    if (!interview?.id) return
-    try {
-      const raw = localStorage.getItem(`agentcode:interview:${interview.id}:axes`)
-      if (raw) {
-        const arr = JSON.parse(raw) as string[]
-        if (Array.isArray(arr) && arr.length) setAxesTouched(new Set(arr))
-      }
-    } catch { /* private browsing / malformed — start empty */ }
-    coverageHydratedRef.current = true
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [interview?.id])
-
-  // Persist coverage on every change, but only after hydration has run so the
-  // initial empty Set can't overwrite a stored value on first mount.
-  useEffect(() => {
-    if (!interview?.id || !coverageHydratedRef.current) return
-    try {
-      localStorage.setItem(
-        `agentcode:interview:${interview.id}:axes`,
-        JSON.stringify(Array.from(axesTouched)),
-      )
-    } catch { /* quota / private browsing — non-fatal */ }
-  }, [axesTouched, interview?.id])
+    const answer = interview?.transcript?.filter(turn => turn.role === 'user').map(turn => turn.content).join(' ').toLowerCase() ?? ''
+    const covered = (problem?.eval_rubric ?? []).filter(axis => {
+      const keyword = axis.criterion.toLowerCase().split(/[\s_-]/).find(word => word.length > 3)
+      return keyword && answer.includes(keyword)
+    })
+    setAxesTouched(new Set(covered.map(axis => axis.criterion)))
+  }, [interview?.transcript, problem?.eval_rubric])
 
   // The conversational state machine that makes voice-mode feel like a
   // phone call, not a chat:
@@ -603,63 +439,105 @@ export default function InterviewPage({ params }: Props) {
   // appears with a single interviewer entry.
   const openingSpokenRef = useRef(false)
   useEffect(() => {
-    if (openingSpokenRef.current) return
+    if (!hasPro || openingSpokenRef.current) return
     if (stage !== 'active' || !interview?.transcript) return
     if (interview.transcript.length !== 1) return
     const first = interview.transcript[0]
     if (first.role !== 'interviewer' || !first.content) return
     openingSpokenRef.current = true
     tts.speak(first.content)
-  }, [stage, interview?.transcript, tts])
+  }, [stage, interview?.transcript, tts, hasPro])
   useEffect(() => {
     if (srRef.current.state === 'unsupported') return
     const ttsBusy = tts.state === 'speaking'
     const sending = isStreaming
-    const wantMic = voiceMode && stage === 'active' && !ttsBusy && !sending && !interview?.completed
+    const wantMic = hasPro && voiceMode && stage === 'active' && !ttsBusy && !sending && !processing && timer.totalRemaining > 0 && !interview?.completed
     if (wantMic && srRef.current.state === 'idle') {
       srRef.current.start()
     } else if (!wantMic && srRef.current.state === 'listening') {
       srRef.current.stop()
     }
-  }, [voiceMode, stage, tts.state, isStreaming, interview?.completed, sr.state])
+  }, [hasPro, voiceMode, stage, tts.state, isStreaming, interview?.completed, sr.state, processing, timer.totalRemaining])
 
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [showUpgrade, setShowUpgrade] = useState(false)
 
-  // Step 1: load problem → reading phase
-  const loadProblem = useCallback(async () => {
-    if (!session?.accessToken) return
-    setLoadingProblem(true)
-    setLoadError(null)
-    try {
-      const prob = await problems.get(slug, session.accessToken)
-      setProblem(prob)
-      setStage('reading')
-    } catch (err) {
-      console.error(err)
-      const msg = err instanceof Error ? err.message : 'Failed to load problem'
-      setLoadError(msg.includes('403') || msg.includes('402')
-        ? 'This problem requires a Pro subscription.'
-        : 'Could not load this problem. Check your connection and try again.')
-    } finally {
-      setLoadingProblem(false)
+  const useSessionURL = useCallback((id?: string) => {
+    const target = new URL(window.location.href)
+    if (id) target.searchParams.set('session', id)
+    else target.searchParams.delete('session')
+    window.history.replaceState(window.history.state, '', target)
+  }, [])
+
+  useEffect(() => {
+    const token = tokenRef.current
+    if (!hasToken || !token) return
+    const controller = new AbortController()
+    setResumeStatus('checking')
+    setInterview(null)
+    setProblem(null)
+    setStage('idle')
+    setNeedsSync(false)
+    const requested = new URLSearchParams(window.location.search).get('session')
+    async function resume(token: string) {
+      try {
+        const [candidate, catalogQuestion] = requested
+          ? [await interviews.get(requested, token, controller.signal), null]
+          : await Promise.all([
+            interviews.active(slug, token, controller.signal),
+            problems.get(slug, token, controller.signal).catch((err: unknown) => {
+              if (err instanceof APIError && err.status === 404) return null
+              throw err
+            }),
+          ])
+        if (candidate?.problem_slug && candidate.problem_slug !== slug) throw new APIError('Session belongs to another problem.', 404)
+        const savedQuestion = requested && !candidate?.completed
+          ? await problems.get(slug, token, controller.signal).catch((err: unknown) => {
+            if (err instanceof APIError && err.status === 404) return null
+            throw err
+          }) : catalogQuestion
+        if (controller.signal.aborted) return
+        if (!candidate && !savedQuestion) throw new APIError('Question not found.', 404)
+        setProblem(savedQuestion)
+        if (candidate) {
+          setInterview(candidate)
+          setStage('active')
+          useSessionURL(candidate.id)
+        }
+        setResumeStatus('ready')
+      } catch (err) {
+        if (controller.signal.aborted) return
+        setLoadError(err instanceof APIError && err.status === 404
+          ? (requested ? 'This saved interview could not be found.' : 'This interview question could not be found.')
+          : 'Could not load this question or check for saved progress. Please try again.')
+        setResumeStatus('failed')
+      }
     }
-  }, [session, slug])
+    void resume(token)
+    return () => controller.abort()
+  }, [slug, ownerID, hasToken, resumeAttempt, useSessionURL])
 
   // Step 2: begin session after reading
   const beginInterview = useCallback(async () => {
     if (!session?.accessToken || !problem) return
     setStage('starting')
     setLoadError(null)
+    setShowUpgrade(false)
     try {
       const sess = await interviews.start({ problem_id: problem.id, mode: 'practice' }, session.accessToken)
       setInterview(sess)
+      useSessionURL(sess.id)
       setStage('active')
     } catch (err) {
-      console.error(err)
-      setLoadError('Could not start the interview session. Please try again.')
+      if (err instanceof APIError && err.status === 402) {
+        setLoadError(err.message)
+        setShowUpgrade(!hasPro)
+      } else {
+        setLoadError('Could not start the interview session. Please try again.')
+      }
       setStage('reading')
     }
-  }, [session, problem])
+  }, [session, problem, hasPro, useSessionURL])
 
   // confirmEndOpen drives the destructive-action confirm modal. Ending a
   // session is one-click-irreversible (verdict locks in immediately), so a
@@ -677,142 +555,109 @@ export default function InterviewPage({ params }: Props) {
   const [isFinalizing, setIsFinalizing] = useState(false)
 
   const endInterview = useCallback(async () => {
-    if (!session?.accessToken || !interview) return
-    sr.stop(); tts.cancel()
+    if (!accessToken || !sessionID || isStreaming || isFinalizing || processing) return
+    sr.stop()
+    tts.cancel()
     setConfirmEndOpen(false)
+    setEndError(null)
     setIsFinalizing(true)
     try {
-      const result = await interviews.end(interview.id, session.accessToken)
+      const result = await interviews.end(sessionID, await getAccessToken(accessToken))
       setInterview(result)
-      // Session is over — drop the persisted coverage hint so completed
-      // interviews don't accumulate stale localStorage keys.
-      try { localStorage.removeItem(`agentcode:interview:${interview.id}:axes`) }
-      catch { /* private browsing — nothing to clean */ }
+      router.refresh()
     } catch (err) {
-      console.error(err)
-      setLoadError('Could not finalize your interview. Please try again.')
+      setNeedsSync(true)
+      setEndError(err instanceof APIError && err.status === 409
+        ? err.message
+        : 'Could not finalize your interview. Try again after the session finishes syncing.')
     } finally {
       setIsFinalizing(false)
     }
-  }, [session, interview, sr, tts])
+  }, [accessToken, sessionID, isStreaming, isFinalizing, processing, sr, tts, router, getAccessToken])
 
-  // Auto-end when the timer hits zero. Placed after endInterview so the const
-  // is in scope. Also fixes stage check: active stage is 'active', not 'interview'.
-  const autoEndFiredRef = useRef(false)
+  const countdownSession = useRef<string | null>(null)
   useEffect(() => {
-    if (
-      stage === 'active' &&
-      !interview?.completed &&
-      timer.totalRemaining === 0 &&
-      !autoEndFiredRef.current
-    ) {
-      autoEndFiredRef.current = true
-      endInterview()
+    if (stage !== 'active' || !sessionID || interview?.completed) return
+    if (timer.totalRemaining > 0) {
+      countdownSession.current = sessionID
+    } else if (countdownSession.current === sessionID && !isStreaming && !isFinalizing && !processing) {
+      countdownSession.current = null
+      void endInterview()
     }
-  }, [stage, interview?.completed, timer.totalRemaining, endInterview])
+  }, [stage, sessionID, interview?.completed, timer.totalRemaining, isStreaming, isFinalizing, processing, endInterview])
 
-  // Mirror live timer values into a ref so sendWithText doesn't get rebuilt
-  // every second. Without this, the useCallback closure captures timer.totalElapsed
-  // and re-creates on every tick, cascading into useSpeechRecognition rebuild and
-  // a full second-by-second re-render of the entire interview pane.
-  const timerRef = useRef({ phaseId: timer.phase.id, totalElapsed: timer.totalElapsed })
-  useEffect(() => {
-    timerRef.current = { phaseId: timer.phase.id, totalElapsed: timer.totalElapsed }
-  }, [timer.phase.id, timer.totalElapsed])
+  function returnToLaunch() {
+    useSessionURL()
+    if (interview?.completed && !problem) {
+      setResumeStatus('checking')
+      setResumeAttempt(value => value + 1)
+      return
+    }
+    setInterview(null)
+    setStage(problem ? 'reading' : 'idle')
+    setEndError(null)
+    setSendError(null)
+    setNeedsSync(false)
+  }
+
+  if (authStatus === 'loading' || (hasToken && !session?.error && resumeStatus === 'checking')) {
+    return <div className="page p-6 text-center" role="status">Checking for your saved interview…</div>
+  }
+  if (resumeStatus === 'failed' && hasToken) {
+    return <div className="page mx-auto max-w-md space-y-3 p-6 text-center">
+      <p role="alert">{loadError}</p>
+      <button type="button" className="btn-primary" onClick={() => setResumeAttempt(value => value + 1)}>Try again</button>
+      <Link className="btn-secondary ml-2" href="/interview">Back to interviews</Link>
+    </div>
+  }
 
   // ── Not signed in ──────────────────────────────────────────────────────────
-  if (!session) {
+  if (!hasToken || session?.error) {
     return (
       <div className="page flex items-center justify-center" style={{ minHeight: 'calc(100vh - 49px)' }}>
-        <a href="/login" className="btn-primary">Sign in to access interview mode</a>
+        <Link
+          href={`/login?callbackUrl=${encodeURIComponent(`/interview/${slug}`)}`}
+          onClick={event => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+            event.preventDefault()
+            router.push(`/login?callbackUrl=${encodeURIComponent(window.location.pathname + window.location.search)}`)
+          }}
+          className="btn-primary"
+        >Sign in to access interview mode</Link>
       </div>
     )
   }
 
-  // ── Idle — compact launch card (modal-style, replaces the old full-page preview) ──
   if (stage === 'idle') {
-    const slugPersona = (() => {
-      const s = slug.toLowerCase()
-      if (s.includes('anthropic')) return { name: 'Jordan', co: 'Anthropic' }
-      if (s.includes('openai') || s.includes('gpt')) return { name: 'Riley', co: 'OpenAI' }
-      if (s.includes('google') || s.includes('deepmind')) return { name: 'Sam', co: 'Google DeepMind' }
-      return { name: 'Alex', co: 'Senior AI Engineer' }
-    })()
-
-    const PHASES_PREVIEW = [
-      { label: 'Clarification', time: '3m'  },
-      { label: 'Core Answer',   time: '20m' },
-      { label: 'Deep Dive',     time: '15m' },
-      { label: 'Wrap-up',       time: '5m'  },
-    ]
-
+    const locked = Boolean(problem && !problem.description && !hasPro && problem.tier_required !== 'free')
+    const persona = getPersona(problem?.company_tags)
+    const topic = TRACK_CATEGORIES.find(category => category.value === problem?.category)?.label
     return (
-      <div
-        className="flex items-center justify-center bg-[var(--surface)] px-4"
-        style={{ minHeight: 'calc(100vh - 49px)' }}
-      >
-        {/* Compact launch card — modal-style, no extra page chrome */}
-        <div className="w-full max-w-md bg-[var(--surface-1)] border border-[var(--border)] rounded-md shadow-lg overflow-hidden">
-          {/* Header */}
-          <div className="px-5 py-4 border-b border-[var(--border)] flex items-center gap-3">
-            <div className="w-10 h-10 rounded-full bg-[var(--text)] text-[var(--surface)] flex items-center justify-center text-sm font-semibold shrink-0">
-              {slugPersona.name[0]}
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="text-sm font-semibold text-[var(--text)]">{slugPersona.name}</div>
-              <div className="text-xs text-[var(--text-3)]">{slugPersona.co} · Senior AI Engineer</div>
-            </div>
-            <span className="text-xs text-[var(--green)] border border-[var(--green-border)] bg-[var(--green-dim)] px-2 py-1 rounded-sm font-medium">
-              Ready
-            </span>
-          </div>
-
-          {/* Problem title */}
-          <div className="px-5 py-3 border-b border-[var(--border)] bg-[var(--surface-2)]">
-            <div className="text-xs uppercase tracking-wider text-[var(--text-3)] mb-1">Problem</div>
-            <div className="text-sm font-medium text-[var(--text)] capitalize">
-              {slug.replace(/-/g, ' ')}
-            </div>
-          </div>
-
-          {/* Phase mini-strip */}
-          <div className="px-5 py-4 border-b border-[var(--border)]">
-            <div className="text-xs uppercase tracking-wider text-[var(--text-3)] mb-2.5">
-              Session · 43 min
-            </div>
-            <div className="grid grid-cols-4 gap-2">
-              {PHASES_PREVIEW.map((p, i) => (
-                <div key={p.label} className="text-center px-2 py-2 border border-[var(--border)] bg-[var(--surface)] rounded-sm">
-                  <div className="text-xs font-semibold text-[var(--text)]">{p.time}</div>
-                  <div className="text-xs text-[var(--text-3)] mt-0.5 truncate">{p.label}</div>
-                  {i < PHASES_PREVIEW.length - 1 && (
-                    <div className="hidden" aria-hidden />
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* CTA */}
-          <div className="px-5 py-4 space-y-3">
-            {loadError && (
-              <div role="alert" className="text-xs px-3 py-2 border border-[var(--red-border)] bg-[var(--red-dim)] text-[var(--red)] rounded-sm">
-                {loadError}
+      <div className="page bg-[var(--surface)]">
+        <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
+          <Link href="/interview" className="text-sm font-medium text-[var(--text-2)] underline underline-offset-4">← Interview questions</Link>
+          <section className="mt-5 overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface-1)] shadow-sm">
+            <div className="p-5 sm:p-7">
+              <div className="mb-3 flex flex-wrap gap-2 text-xs font-medium text-[var(--text-2)]">
+                {problem?.difficulty && <span className="rounded border border-[var(--border)] px-2 py-1 capitalize">{problem.difficulty}</span>}
+                {problem?.problem_type && <span className="rounded border border-[var(--border)] px-2 py-1 capitalize">{problem.problem_type}</span>}
+                {topic && <span className="rounded border border-[var(--border)] px-2 py-1">{topic}</span>}
               </div>
-            )}
-            <button
-              onClick={loadProblem}
-              disabled={loadingProblem}
-              className="w-full inline-flex items-center justify-center gap-2 text-sm font-semibold px-4 py-2.5 bg-[var(--brand)] text-[var(--brand-fg)] hover:bg-[var(--brand-hover)] rounded-sm transition-colors disabled:opacity-40 shadow-sm"
-            >
-              {loadingProblem
-                ? <><span className="spinner" /> Loading…</>
-                : loadError ? 'Try again' : <>Start interview <span aria-hidden>→</span></>}
-            </button>
-            <p className="text-xs text-[var(--text-3)] text-center">
-              45 minutes · 2 min to read · clock starts when you begin
-            </p>
-          </div>
+              <h1 className="text-2xl font-semibold tracking-tight text-[var(--text)] sm:text-3xl">{problem?.title ?? slug.replace(/-/g, ' ')}</h1>
+              <p className="mt-2 text-sm text-[var(--text-2)]">45 minutes · Simulated interviewer {persona.name}</p>
+              {problem?.company_tags?.length ? <p className="mt-3 text-sm capitalize text-[var(--text-2)]">{problem.company_tags.join(' · ')}</p> : null}
+            </div>
+            <ol className="grid grid-cols-2 gap-3 border-y border-[var(--border)] bg-[var(--surface)] px-5 py-4 sm:grid-cols-4 sm:px-7" aria-label="Interview phases">
+              {PHASES.map(phase => (
+                <li key={phase.id} className="min-w-0 text-sm font-medium text-[var(--text)]">{phase.label}<span className="block text-xs font-normal text-[var(--text-2)]">{Math.round(phase.durationSecs / 60)} min</span></li>
+              ))}
+            </ol>
+            <div className="flex flex-wrap items-center justify-between gap-4 p-5 sm:px-7">
+              <p className="text-sm text-[var(--text-2)]">{locked ? 'This question requires Pro.' : 'Read the prompt before starting the timer.'}</p>
+              {locked ? <Link href="/pricing" className="btn-primary">See Pro plans</Link>
+                : <button type="button" disabled={!problem} onClick={() => { setLoadError(null); setShowUpgrade(false); setStage('reading') }} className="btn-primary">Read question →</button>}
+            </div>
+          </section>
         </div>
       </div>
     )
@@ -875,6 +720,12 @@ export default function InterviewPage({ params }: Props) {
                   {problem.category.replace(/_/g, ' ')}
                 </span>
               )}
+              {problem?.problem_type && (
+                <span className="rounded-sm border border-[var(--border)] bg-[var(--surface-1)] px-2.5 py-1 text-xs font-medium capitalize text-[var(--text-2)]">
+                  {problem.problem_type}
+                </span>
+              )}
+              <span className="rounded-sm border border-[var(--border)] bg-[var(--surface-1)] px-2.5 py-1 text-xs text-[var(--text-2)]">45 min interview</span>
               {problem?.company_tags?.map(tag => (
                 <span key={tag} className="text-xs font-medium text-[var(--text-3)] bg-[var(--surface-1)] border border-[var(--border)] px-2.5 py-1 rounded-sm capitalize">
                   {tag}
@@ -887,8 +738,8 @@ export default function InterviewPage({ params }: Props) {
           )}
 
           {/* Problem description — generous typography for comfortable reading */}
-          <div className="prose-interview text-[15px] text-[var(--text)] leading-relaxed">
-            <MarkdownText text={problem?.description ?? ''} />
+          <div className="max-w-prose">
+            <ProblemMarkdown src={problem?.description ?? ''} />
           </div>
 
           {/* Rubric — what gets scored, presented as a clean info card */}
@@ -901,14 +752,14 @@ export default function InterviewPage({ params }: Props) {
                 <span className="text-xs text-[var(--text-3)]">{problem.eval_rubric.length} criteria</span>
               </div>
               <ul className="divide-y divide-[var(--border)]">
-                {problem.eval_rubric.slice(0, 6).map(r => {
+                {problem.eval_rubric.map(r => {
                   const label = r.criterion.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
                   return (
                     <li key={r.criterion} className="flex items-center gap-3 px-5 py-3">
                       <span className="text-sm text-[var(--text)] font-medium flex-1">{label}</span>
                       <div className="flex items-center gap-2 shrink-0">
                         <div className="w-20 h-1.5 bg-[var(--surface-3)] rounded-sm overflow-hidden">
-                          <div className="h-full bg-[var(--brand)] rounded-sm" style={{ width: `${Math.min(100, r.weight * 4)}%` }} />
+                          <div className="h-full bg-[var(--brand)] rounded-sm" style={{ width: `${Math.max(0, Math.min(100, r.weight))}%` }} />
                         </div>
                         <span className="text-xs font-mono tabular-nums text-[var(--text-2)] w-10 text-right">{r.weight}%</span>
                       </div>
@@ -924,11 +775,13 @@ export default function InterviewPage({ params }: Props) {
         <div className="fixed bottom-0 left-0 right-0 z-20 border-t border-[var(--border)] bg-[var(--surface-1)]/95 backdrop-blur-sm">
           <div className="max-w-3xl mx-auto px-6 py-3 flex items-center justify-between gap-4">
             <div className="text-xs text-[var(--text-3)] min-w-0">
-              {readingDone
+              {loadError ? <p role="alert" className="text-[var(--red)]">{loadError}</p> : readingDone
                 ? <span className="text-[var(--text-2)]">Take your time. The clock starts when you begin.</span>
                 : <>Suggested reading: <span className="font-mono tabular-nums text-[var(--text)]">{Math.ceil((READING_SOFT_SECS - readingElapsed) / 60)}m</span> remaining. You can begin anytime.</>}
             </div>
-            <button
+            {showUpgrade ? (
+              <Link href="/pricing" className="btn-primary shrink-0">See Pro plans</Link>
+            ) : <button
               onClick={beginInterview}
               disabled={stage === 'starting'}
               className="inline-flex items-center gap-2 text-sm font-semibold px-5 py-2 bg-[var(--brand)] text-[var(--brand-fg)] hover:bg-[var(--brand-hover)] rounded-sm transition-colors disabled:opacity-40 shadow-sm shrink-0"
@@ -936,7 +789,7 @@ export default function InterviewPage({ params }: Props) {
               {stage === 'starting'
                 ? <><span className="spinner" /> Starting…</>
                 : <>Begin interview <span aria-hidden>→</span></>}
-            </button>
+            </button>}
           </div>
         </div>
       </div>
@@ -947,8 +800,8 @@ export default function InterviewPage({ params }: Props) {
   if (interview?.completed) {
     return (
       <div className="page">
-        <div className="max-w-2xl mx-auto px-6 py-8">
-          <VerdictCard session={interview} />
+        <div className="mx-auto max-w-[84rem] px-4 pb-10 pt-5 sm:px-6 lg:px-8">
+          <VerdictCard session={interview} onRetake={returnToLaunch} />
         </div>
       </div>
     )
@@ -964,7 +817,6 @@ export default function InterviewPage({ params }: Props) {
   const isFirstTurn = userTurns === 0
 
   const isClarification = timer.phase.id === 'clarification'
-  const clarQsLeft = Math.max(0, 3 - userTurns)
 
   // The active solution content (text or code editor)
   const solutionContent = editorMode === 'code' ? codeValue : message
@@ -972,11 +824,8 @@ export default function InterviewPage({ params }: Props) {
   // Send whatever is in the active editor
   function handleSend() {
     const content = solutionContent.trim()
-    if (!content || isStreaming) return
-    sendWithText(content)
-    // Clear after send
-    if (editorMode === 'text') setMessage('')
-    else setCodeValue('')
+    if (!content || isStreaming || processing || timer.totalRemaining === 0) return
+    void sendWithText(content)
   }
 
   // Text placeholder varies by phase
@@ -985,71 +834,36 @@ export default function InterviewPage({ params }: Props) {
     : isClarification && isFirstTurn
     ? 'Ask a clarifying question about the problem…'
     : isClarification
-    ? `Ask clarifying question (${clarQsLeft} left)…`
+    ? 'Type your next question or start your answer…'
     : isFirstTurn
-    ? 'Walk me through your approach: structure, trade-offs, implementation…'
+    ? 'Describe your approach and the trade-offs you considered…'
     : 'Continue your answer…'
 
   return (
-    <div className="flex bg-[var(--surface)]" style={{ height: 'calc(100vh - 49px)' }}>
+    <div className="flex h-[calc(100dvh-49px)] min-h-[32rem] bg-[var(--surface)]">
 
-      {/* Mobile guard — the interview workspace is desktop-first by design
-          (Monaco editor + chat + problem panel + scratchpad won't fit at
-          phone widths without losing one of them). Show a friendly notice
-          rather than ship a broken UI. */}
-      <div className="lg:hidden flex-1 flex items-center justify-center px-6 text-center">
-        <div className="max-w-sm">
-          <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-[var(--brand-soft)] text-[var(--brand)] border border-[var(--brand-border)] mb-4">
-            💻
-          </div>
-          <h1 className="text-xl font-semibold mb-2">Use a desktop or tablet</h1>
-          <p className="text-sm text-[var(--text-2)] mb-6">
-            The AI interview simulator combines a problem panel, code editor,
-            and live chat — they don&rsquo;t fit on phone screens. Open this on a
-            laptop or tablet to begin.
-          </p>
-          <a href="/interview" className="btn-secondary btn-sm">Back to interviews</a>
-        </div>
-      </div>
-
-      {/* ═══════════════════════════════════════════════════════════════
-          LEFT PANEL — Problem statement always visible (like LeetCode)
-          width: 42% on large screens, hidden on mobile
-          ═══════════════════════════════════════════════════════════════ */}
-      <div className="hidden lg:flex flex-col w-[42%] shrink-0 border-r border-[var(--border)] bg-[var(--surface)]">
-
-        {/* Problem header bar */}
-        <div className="flex items-center gap-3 px-5 py-3 border-b border-[var(--border)] bg-[var(--surface-1)] shrink-0">
-          <span
-            className="w-2 h-2 rounded-full shrink-0"
-            style={{ background: DIFF_COLOR[problem?.difficulty ?? 'easy'] ?? 'var(--text-3)' }}
-          />
-          <span className="text-sm font-semibold text-[var(--text)] truncate flex-1">
-            {problem?.title ?? slug.replace(/-/g, ' ')}
-          </span>
-          <div className="flex items-center gap-1.5 shrink-0">
+      <section aria-labelledby="interview-question-title" className="hidden min-w-0 w-[42%] shrink-0 flex-col border-r border-[var(--border)] lg:flex">
+        <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface-1)] px-6 py-4">
+          <h1 id="interview-question-title" className="text-lg font-semibold leading-snug">
+            {problem?.title ?? interview.problem?.title ?? slug.replace(/-/g, ' ')}
+          </h1>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
             {problem?.difficulty && (
-              <span className="text-xs font-medium uppercase tracking-wide border border-[var(--border)] px-2 py-0.5 rounded-sm text-[var(--text-3)]">
+              <span className="font-medium capitalize" style={{ color: DIFF_COLOR[problem.difficulty] }}>
                 {problem.difficulty}
               </span>
             )}
             {problem?.category && (
-              <span className="text-xs font-medium border border-[var(--border)] px-2 py-0.5 rounded-sm text-[var(--text-3)] capitalize">
-                {problem.category.replace(/_/g, ' ')}
-              </span>
+              <span className="capitalize text-[var(--text-2)]">{problem.category.replace(/_/g, ' ')}</span>
             )}
           </div>
-        </div>
-
-        {/* Problem body — scrollable */}
-        <div className="flex-1 overflow-y-auto px-6 py-5 text-sm text-[var(--text)] leading-relaxed">
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" tabIndex={0} role="region" aria-label="Problem statement">
           {problem?.description
-            ? <MarkdownText text={problem.description} />
-            : <p className="text-[var(--text-3)]">Loading problem…</p>
-          }
+            ? <ProblemMarkdown src={problem.description} />
+            : <p className="text-sm text-[var(--text-3)]">Problem statement unavailable.</p>}
         </div>
-
-      </div>
+      </section>
 
       {/* ═══════════════════════════════════════════════════════════════
           RIGHT PANEL — Top bar + solution editor + conversation history
@@ -1062,7 +876,13 @@ export default function InterviewPage({ params }: Props) {
 
         {/* ── Top bar — session control ── */}
         <div className="shrink-0 border-b border-[var(--border)] bg-[var(--surface-1)]">
-          <div className="flex items-center gap-3 px-4 py-2 min-w-0">
+          {problem?.description && (
+            <details className="border-b border-[var(--border)] px-4 py-2 lg:hidden">
+              <summary className="cursor-pointer text-sm font-medium">Problem statement <span className="ml-1 text-[var(--text-2)]">· {problem.title}</span></summary>
+              <div className="max-h-[min(12rem,24dvh)] overflow-y-auto py-3"><ProblemMarkdown src={problem.description} /></div>
+            </details>
+          )}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 min-w-0">
             {/* Phase pipeline with labels on hover */}
             <div className="flex items-center gap-2 shrink-0" role="progressbar" aria-valuenow={timer.phaseIndex + 1} aria-valuemin={1} aria-valuemax={PHASES.length}>
               {PHASES.map((p, i) => {
@@ -1106,7 +926,7 @@ export default function InterviewPage({ params }: Props) {
                   speaking  → "Speaking"  blue
                   voiceMode → "Voice on"  brand
                   default   → "Voice"     muted */}
-            {sr.state !== 'unsupported' && (() => {
+            {hasPro && sr.state !== 'unsupported' && (() => {
               const voiceState = listening
                 ? { label: 'Listening', dot: 'bg-[var(--red)] animate-pulse',
                     cls: 'border-[var(--red-border)] text-[var(--red)] bg-[var(--red-dim)]' }
@@ -1187,13 +1007,22 @@ export default function InterviewPage({ params }: Props) {
 
             <button
               onClick={() => setConfirmEndOpen(true)}
-              className="text-xs font-medium px-2.5 py-1 border border-[var(--red-border)] text-[var(--red)] hover:bg-[var(--red-dim)] rounded-md transition-colors shrink-0"
+              disabled={isStreaming || processing || isFinalizing}
+              className="disabled:opacity-50 text-xs font-medium px-2.5 py-1 border border-[var(--red-border)] text-[var(--red)] hover:bg-[var(--red-dim)] rounded-md transition-colors shrink-0"
               aria-label="End interview"
             >
               End
             </button>
           </div>
 
+          {processing && <p role="status" className="px-4 py-2 text-xs">Checking saved interview progress…</p>}
+          {endError && <p role="alert" className="px-4 py-2 text-xs text-[var(--red)]">{endError}</p>}
+          {timer.totalRemaining === 0 && (
+            <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-xs">
+              <span>Time is up. You can still get a verdict for your saved answers.</span>
+              <button type="button" className="btn-secondary btn-sm" onClick={returnToLaunch} disabled={processing || isFinalizing || isStreaming}>Start another interview</button>
+            </div>
+          )}
           {/* Phase-ending warning — proper banner treatment */}
           {timer.isPhaseEnding && (
             <div className="flex items-center gap-2 px-5 py-2 bg-[var(--yellow-dim)] border-t border-[var(--yellow-border)]">
@@ -1230,7 +1059,7 @@ export default function InterviewPage({ params }: Props) {
                                  'idle'
                 }
                 getAmplitude={tts.getAmplitude}
-                size={64}
+                size={40}
               />
               <div className="flex flex-col">
                 <span className="text-sm font-semibold text-[var(--text)] leading-tight">{persona.name}</span>
@@ -1238,7 +1067,7 @@ export default function InterviewPage({ params }: Props) {
                   {speaking ? <span className="text-[var(--brand)] font-medium">Speaking…</span> :
                    listening ? <span className="text-[var(--red)] font-medium">Listening…</span> :
                    isStreaming ? <span className="text-[var(--yellow)] font-medium">Thinking…</span> :
-                   <>{persona.co} · Senior AI Engineer</>}
+                   persona.co}
                 </span>
               </div>
 
@@ -1289,7 +1118,7 @@ export default function InterviewPage({ params }: Props) {
           </div>
 
           {/* Messages — scrollable, grows to fill available space */}
-          <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4 min-h-0 bg-[var(--surface)]">
+          <div ref={conversationRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-y-contain bg-[var(--surface)] px-3 py-4 sm:px-5" role="region" aria-label="Interview conversation" tabIndex={0}>
 
             {/* Opening placeholder — shown only before the first message loads */}
             {(!interview.transcript || interview.transcript.length === 0) && !isStreaming && (
@@ -1303,18 +1132,19 @@ export default function InterviewPage({ params }: Props) {
             )}
 
             {(interview.transcript || []).map((entry: TranscriptEntry, i: number) => (
-              // Raw entry passed straight through (stable identity) so the memo
-              // holds; content cleanup happens once inside MessageRow.
-              <MessageRow key={i} entry={entry} isFirst={i === 0} personaName={persona.name} />
+              <MessageRow key={i} entry={entry} openingProblem={i === 0 ? problem?.description : undefined} personaName={persona.name} />
             ))}
 
+            {isStreaming && pendingTurn && (
+              <p className="ml-auto max-w-[85%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md bg-[var(--surface-2)] px-3 py-2 text-sm">{pendingTurn.text}</p>
+            )}
             {/* Streaming response */}
             {(isStreaming || streamText) && (
               <div className="flex items-start gap-3">
                 <InterviewerAvatar name={persona.name} isSpeaking={speaking} />
-                <div className="flex-1 text-sm leading-relaxed px-4 py-3 bg-[var(--surface-1)] text-[var(--text)] border border-[var(--border)] rounded-md rounded-tl-sm shadow-sm">
+                <div className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-1)] px-4 py-3">
                   {streamText
-                    ? <><MarkdownText text={streamText} /><span className="inline-block w-0.5 h-[1em] bg-[var(--text)] ml-0.5 align-text-bottom animate-pulse" /></>
+                    ? <ProblemMarkdown src={streamText} generated />
                     : (
                       <span className="flex items-center gap-1.5 py-1" aria-label="Interviewer is thinking">
                         {['animate-bounce [animation-delay:0ms]','animate-bounce [animation-delay:150ms]','animate-bounce [animation-delay:300ms]'].map((cls, idx) => (
@@ -1342,29 +1172,22 @@ export default function InterviewPage({ params }: Props) {
               </div>
             )}
 
-            <div ref={chatEndRef} />
           </div>
         </div>
 
-        {/* ═══════════════════════════════════════════════════════════
-            INPUT — anchored at the bottom, fixed height.
-            Text mode: 220px. Code mode: 45% (editor + optional output).
-            Submit is bottom-right — adjacent to where typing ends.
-            ═══════════════════════════════════════════════════════════ */}
-        <div
-          className="shrink-0 flex flex-col border-t-2 border-[var(--border-2)]"
-          style={{ height: editorMode === 'code' ? '45%' : '220px' }}
-        >
-
+        <section aria-labelledby="answer-heading" className={`flex shrink-0 flex-col border-t border-[var(--border-2)] bg-[var(--surface-1)] ${
+          editorMode === 'code' ? 'h-[clamp(14rem,45%,32rem)]' : 'h-[clamp(11rem,30%,16rem)]'
+        }`}>
           {/* Toolbar */}
-          <div className="flex items-center gap-2 px-5 py-2.5 border-b border-[var(--border)] bg-[var(--surface-1)] shrink-0">
-            <span className="text-xs font-semibold text-[var(--text-2)] uppercase tracking-wider">Your answer</span>
+          <div className="flex flex-wrap items-center gap-2 px-3 sm:px-5 py-2.5 border-b border-[var(--border)] bg-[var(--surface-1)] shrink-0">
+            <h2 id="answer-heading" className="text-sm font-semibold">Your answer</h2>
 
             {/* Text / Code toggle */}
-            <div className="flex border border-[var(--border)] rounded-sm overflow-hidden ml-2 bg-[var(--surface-1)]">
+            <div role="group" aria-label="Answer format" className="inline-flex rounded-md border border-[var(--border)] bg-[var(--surface)] p-0.5">
               <button
                 onClick={() => setEditorMode('text')}
-                className={`text-xs font-medium px-3 py-1.5 transition-colors ${
+                aria-pressed={editorMode === 'text'}
+                className={`rounded text-xs font-medium px-3 py-1.5 transition-colors ${
                   editorMode === 'text'
                     ? 'bg-[var(--brand)] text-[var(--brand-fg)]'
                     : 'text-[var(--text-3)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
@@ -1374,7 +1197,8 @@ export default function InterviewPage({ params }: Props) {
               </button>
               <button
                 onClick={() => setEditorMode('code')}
-                className={`text-xs font-medium px-3 py-1.5 border-l border-[var(--border)] transition-colors ${
+                aria-pressed={editorMode === 'code'}
+                className={`rounded text-xs font-medium px-3 py-1.5 transition-colors ${
                   editorMode === 'code'
                     ? 'bg-[var(--brand)] text-[var(--brand-fg)]'
                     : 'text-[var(--text-3)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
@@ -1387,6 +1211,7 @@ export default function InterviewPage({ params }: Props) {
             {/* Language picker */}
             {editorMode === 'code' && (
               <select
+                aria-label="Programming language"
                 value={codeLang}
                 onChange={e => { setCodeLang(e.target.value); setSbxOutput(''); setSbxError('') }}
                 className="text-xs bg-[var(--surface-1)] border border-[var(--border)] rounded-sm text-[var(--text-2)] px-2 py-1.5 outline-none focus:border-[var(--brand)]"
@@ -1400,7 +1225,7 @@ export default function InterviewPage({ params }: Props) {
             <div className="flex-1" />
 
             {/* Voice input — text mode only */}
-            {editorMode === 'text' && sr.state !== 'unsupported' && (
+            {hasPro && editorMode === 'text' && sr.state !== 'unsupported' && (
               speaking ? (
                 <button
                   onClick={tts.cancel}
@@ -1474,14 +1299,6 @@ export default function InterviewPage({ params }: Props) {
               </button>
             )}
 
-            {/* Submit — primary CTA, visually dominant */}
-            <button
-              onClick={handleSend}
-              disabled={isStreaming || !solutionContent.trim()}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold px-4 py-1.5 bg-[var(--brand)] text-[var(--brand-fg)] hover:bg-[var(--brand-hover)] rounded-sm transition-colors disabled:opacity-30 disabled:cursor-not-allowed shadow-sm"
-            >
-              {isStreaming ? <><span className="spinner" />Sending…</> : <>Submit <span aria-hidden>→</span></>}
-            </button>
           </div>
 
           {/* Editor body */}
@@ -1494,7 +1311,8 @@ export default function InterviewPage({ params }: Props) {
                   value={codeValue}
                   onChange={v => setCodeValue(v ?? '')}
                   options={{
-                    fontSize: 12,
+                    ariaLabel: 'Your code answer',
+                    fontSize: 13,
                     fontFamily: '"JetBrains Mono", "Fira Code", "Cascadia Code", monospace',
                     minimap: { enabled: false },
                     lineNumbers: 'on',
@@ -1513,6 +1331,7 @@ export default function InterviewPage({ params }: Props) {
                 />
               ) : (
                 <textarea
+                  aria-labelledby="answer-heading"
                   value={message}
                   onChange={e => setMessage(e.target.value)}
                   onKeyDown={e => {
@@ -1523,7 +1342,7 @@ export default function InterviewPage({ params }: Props) {
                   }}
                   placeholder={placeholder}
                   disabled={isStreaming}
-                  className={`w-full h-full bg-[var(--surface-1)] text-sm px-5 py-4 resize-none outline-none leading-relaxed placeholder:text-[var(--text-3)] focus:bg-[var(--surface)] transition-colors ${
+                  className={`h-full w-full resize-none bg-[var(--surface)] px-4 py-3 text-sm leading-6 outline-none placeholder:text-[var(--text-3)] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--brand)] sm:px-5 ${
                     listening ? 'text-[var(--text-3)] italic' : 'text-[var(--text)]'
                   }`}
                 />
@@ -1546,20 +1365,28 @@ export default function InterviewPage({ params }: Props) {
           </div>
 
           {/* Footer */}
-          <div className="shrink-0 px-5 py-2 border-t border-[var(--border)] bg-[var(--surface-1)] flex items-center justify-between">
-            <span className="text-xs text-[var(--text-3)]">
+          <div className="flex shrink-0 items-center gap-3 border-t border-[var(--border)] px-3 py-2 sm:px-5">
+            <span className="mr-auto text-xs text-[var(--text-3)]">
               {editorMode === 'code'
-                ? (sbxRuntime === 'e2b' ? 'E2B microVM — run before submitting' : 'Run to verify, then submit')
+                ? (sbxRuntime === 'e2b' ? 'E2B sandbox' : 'Run your code before submitting')
                 : (listening
                     ? <span className="text-[var(--red)] font-medium">Voice active — auto-sends after 2.5s silence</span>
-                    : <>Press <kbd className="text-[10px] font-mono px-1.5 py-0.5 border border-[var(--border)] bg-[var(--surface-2)] rounded-sm">⌘ ↵</kbd> to submit</>)
+                    : <span className="hidden sm:inline"><kbd>Ctrl / ⌘ + Enter</kbd> to send</span>)
               }
             </span>
             {solutionContent.length > 0 && (
-              <span className="text-xs text-[var(--text-3)] tabular-nums font-mono">{solutionContent.length.toLocaleString()} chars</span>
+              <span className="hidden shrink-0 text-xs tabular-nums text-[var(--text-3)] sm:inline">{solutionContent.length.toLocaleString()} chars</span>
             )}
+            <button
+              type="button"
+              onClick={handleSend}
+              disabled={isStreaming || processing || timer.totalRemaining === 0 || !solutionContent.trim()}
+              className="btn-primary btn-sm ml-auto shrink-0"
+            >
+              {isStreaming ? 'Sending…' : 'Send answer'}
+            </button>
           </div>
-        </div>
+        </section>
 
       </div>
 
@@ -1633,41 +1460,15 @@ function InterviewerAvatar({ name, isSpeaking }: { name: string; isSpeaking?: bo
   )
 }
 
-// Memoised: transcript entries are append-only (stable object identity), so
-// once rendered, a message never re-renders — even while a new response
-// streams in at up to 60 state updates/second. Without memo, every SSE chunk
-// re-ran MarkdownText's regex parsing for the ENTIRE transcript (40+ turns ×
-// 200 chunks per response = tens of thousands of redundant parses per turn).
-const MessageRow = React.memo(function MessageRow({ entry, isFirst, personaName }: {
+// Keep saved turns stable while a new reply streams.
+const MessageRow = React.memo(function MessageRow({ entry, openingProblem, personaName }: {
   entry: TranscriptEntry
-  isFirst: boolean
+  openingProblem?: string
   personaName: string
 }) {
-  // Legacy-content cleanup lives INSIDE the memoised component so it runs once
-  // per message, not once per message per parent render.
-  const content = React.useMemo(() => {
-    let c = entry.content
-    if (entry.role !== 'interviewer') return c
-    // Legacy sessions have the full problem description injected into the
-    // first interviewer message. Since the left panel already shows it,
-    // trim that content so only the closing question is shown.
-    if (isFirst) {
-      const cutMarkers = [
-        '\n\nSCENARIO\n', '\n\nProblem:', 'SCENARIO\n', '## Scenario',
-        '\n\nA fintech', '\n\nYou are', '\n\nThe system',
-      ]
-      for (const marker of cutMarkers) {
-        if (c.indexOf(marker) !== -1) {
-          // Keep only the last paragraph (the actual first question)
-          c = c.split('\n\n').filter(Boolean).pop() ?? c
-          break
-        }
-      }
-    }
-    // Strip em / en dashes from legacy interviewer messages. The prompt
-    // forbids them now, but older transcripts still have them.
-    return c.replace(/[–—]\s*/g, '. ')
-  }, [entry, isFirst])
+  const content = openingProblem
+    ? entry.content.replace(openingProblem.trim(), '').trim() || entry.content
+    : entry.content
 
   if (entry.role === 'user') {
     return (
@@ -1676,7 +1477,7 @@ const MessageRow = React.memo(function MessageRow({ entry, isFirst, personaName 
           You
         </div>
         <div className="max-w-[78%] text-sm leading-relaxed px-4 py-3 bg-[var(--brand-soft)] border border-[var(--brand-border)] text-[var(--text)] rounded-md rounded-tr-sm shadow-sm">
-          <p className="whitespace-pre-wrap">{entry.content}</p>
+          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{entry.content}</p>
         </div>
       </div>
     )
@@ -1684,8 +1485,8 @@ const MessageRow = React.memo(function MessageRow({ entry, isFirst, personaName 
   return (
     <div className="flex items-start gap-3">
       <InterviewerAvatar name={personaName} />
-      <div className="flex-1 text-sm leading-relaxed px-4 py-3 bg-[var(--surface-1)] text-[var(--text)] border border-[var(--border)] rounded-md rounded-tl-sm shadow-sm">
-        <MarkdownText text={content} />
+      <div className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-1)] px-4 py-3">
+        <ProblemMarkdown src={content} generated />
       </div>
     </div>
   )

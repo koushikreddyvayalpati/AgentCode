@@ -7,11 +7,11 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/agentcode/backend/internal/auth"
 	"github.com/agentcode/backend/pkg/claude"
 	"github.com/agentcode/backend/pkg/quota"
 	"github.com/agentcode/backend/pkg/respond"
+	"github.com/go-chi/chi/v5"
 )
 
 type Handler struct {
@@ -44,10 +44,19 @@ func (h *Handler) MyUsage(w http.ResponseWriter, r *http.Request) {
 		respond.JSON(w, http.StatusOK, quota.UsageSnapshot{Tier: claims.Tier})
 		return
 	}
-	snap := h.quota.Snapshot(r.Context(), claims.UserID, claims.Tier)
+	snap, err := h.svc.GetUsage(r.Context(), claims.UserID, h.quota)
+	if errors.Is(err, ErrNotFound) {
+		respond.Error(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		slog.Error("get usage failed", "user_id", claims.UserID, "err", err)
+		respond.Error(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	respond.JSON(w, http.StatusOK, snap)
 }
-
 
 func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 	claims := auth.ClaimsFromCtx(r.Context())
@@ -92,14 +101,14 @@ func (h *Handler) ExportMe(w http.ResponseWriter, r *http.Request) {
 // DeleteMe handles DELETE /api/v1/users/me — GDPR right to erasure.
 //
 // Deletion semantics:
-//   1. The user row is removed; ON DELETE CASCADE cleans up submissions,
-//      sandbox_runs, skill_scores, user_problem_stats, streaks, daily_entries,
-//      and interview_sessions in one transaction.
-//   2. Stripe subscription is cancelled separately by the billing service so
-//      the deletion does NOT race with the next webhook.
-//   3. The refresh-token cookie is cleared; the access token continues to
-//      validate until its 15-minute TTL expires (acceptable — no further
-//      authenticated reads can succeed because the user row is gone).
+//  1. The user row is removed; ON DELETE CASCADE cleans up submissions,
+//     sandbox_runs, skill_scores, user_problem_stats, streaks, daily_entries,
+//     and interview_sessions in one transaction.
+//  2. Stripe subscription is cancelled separately by the billing service so
+//     the deletion does NOT race with the next webhook.
+//  3. The refresh-token cookie is cleared; the access token continues to
+//     validate until its 15-minute TTL expires (acceptable — no further
+//     authenticated reads can succeed because the user row is gone).
 //
 // Idempotent: a second call returns 204 even if the user is already deleted.
 func (h *Handler) DeleteMe(w http.ResponseWriter, r *http.Request) {
@@ -128,8 +137,9 @@ func (h *Handler) DeleteMe(w http.ResponseWriter, r *http.Request) {
 // GetMyCalendar returns the authenticated user's 365-day streak calendar.
 func (h *Handler) GetMyCalendar(w http.ResponseWriter, r *http.Request) {
 	claims := auth.ClaimsFromCtx(r.Context())
+	w.Header().Set("Cache-Control", "private, no-store")
 
-	days, err := h.svc.GetCalendar(r.Context(), claims.UserID)
+	days, err := h.svc.GetCalendar(r.Context(), claims.UserID, true)
 	if err != nil {
 		slog.Error("get calendar failed", "err", err, "user_id", claims.UserID)
 		respond.Error(w, http.StatusInternalServerError, "internal error")
@@ -153,7 +163,7 @@ func (h *Handler) GetCalendarByUsername(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	days, err := h.svc.GetCalendar(r.Context(), profile.ID)
+	days, err := h.svc.GetCalendar(r.Context(), profile.ID, false)
 	if err != nil {
 		slog.Error("get calendar failed", "err", err, "username", username)
 		respond.Error(w, http.StatusInternalServerError, "internal error")

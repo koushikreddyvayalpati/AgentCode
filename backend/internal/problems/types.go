@@ -42,15 +42,17 @@ type ProblemListItem struct {
 	AttemptCount int      `json:"attempt_count"`
 	AvgScore     float64  `json:"avg_score"`
 	// User-specific (populated if authenticated)
-	Solved      *bool    `json:"solved,omitempty"`
-	BestScore   *int     `json:"best_score,omitempty"`
+	Solved    *bool `json:"solved,omitempty"`
+	BestScore *int  `json:"best_score,omitempty"`
 }
 
 type ListParams struct {
-	Difficulty string
-	Category   string
-	Company    string
-	Search     string
-	Limit      int
-	Offset     int
+	Difficulty  string
+	Category    string
+	ProblemType string
+	FreeOnly    bool
+	Company     string
+	Search      string
+	Limit       int
+	Offset      int
 }

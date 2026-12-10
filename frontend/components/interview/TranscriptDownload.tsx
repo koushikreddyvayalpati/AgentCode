@@ -65,18 +65,7 @@ export default function TranscriptDownload({ sessionId }: Props) {
   }
 
   return (
-    <div className="border border-[var(--border)] bg-[var(--surface-1)] p-5">
-      <div className="flex items-start justify-between gap-4 mb-3">
-        <div>
-          <div className="text-xs font-semibold text-[var(--text-2)] uppercase tracking-wider mb-1">
-            Download transcript
-          </div>
-          <p className="text-xs text-[var(--text-3)] leading-relaxed">
-            Save a copy of the full conversation, verdict, and dimension scores.
-          </p>
-        </div>
-      </div>
-
+    <div aria-label="Download transcript">
       <div className="flex gap-2 flex-wrap">
         <button
           onClick={() => download('md')}
@@ -84,7 +73,7 @@ export default function TranscriptDownload({ sessionId }: Props) {
           className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 border border-[var(--border)] text-[var(--text)] bg-[var(--surface)] hover:bg-[var(--surface-2)] rounded-sm transition-colors disabled:opacity-40 disabled:cursor-wait"
         >
           <DocIcon />
-          {downloading === 'md' ? 'Preparing…' : 'Markdown (.md)'}
+          {downloading === 'md' ? 'Preparing…' : 'Markdown'}
         </button>
         <button
           onClick={() => download('json')}
@@ -92,7 +81,7 @@ export default function TranscriptDownload({ sessionId }: Props) {
           className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 border border-[var(--border)] text-[var(--text)] bg-[var(--surface)] hover:bg-[var(--surface-2)] rounded-sm transition-colors disabled:opacity-40 disabled:cursor-wait"
         >
           <CodeIcon />
-          {downloading === 'json' ? 'Preparing…' : 'JSON (.json)'}
+          {downloading === 'json' ? 'Preparing…' : 'JSON'}
         </button>
       </div>
 

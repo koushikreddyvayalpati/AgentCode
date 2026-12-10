@@ -25,12 +25,19 @@ type InterviewMessage struct {
 	Content string `json:"content"`
 }
 
+type VerdictFeedback struct {
+	Strengths    []string `json:"strengths,omitempty"`
+	Improvements []string `json:"improvements,omitempty"`
+	NextStep     string   `json:"next_step,omitempty"`
+}
+
 type VerdictResult struct {
-	Score           int            `json:"final_score"`
-	Verdict         string         `json:"verdict"` // strong_hire|hire|borderline|no_hire
-	Reason          string         `json:"verdict_reason"`
-	DimensionScores map[string]int `json:"dimension_scores"`
-	TokensUsed      int            `json:"-"`
+	Score           int              `json:"final_score"`
+	Verdict         string           `json:"verdict"` // strong_hire|hire|borderline|no_hire
+	Reason          string           `json:"verdict_reason"`
+	DimensionScores map[string]int   `json:"dimension_scores"`
+	Feedback        *VerdictFeedback `json:"feedback,omitempty"`
+	TokensUsed      int              `json:"-"`
 }
 
 // Live-conversation prompt. Knows NOTHING about verdicts, JSON, or scoring.
@@ -217,7 +224,12 @@ const interviewVerdictPrompt = `You are a senior AI systems engineer producing a
 {
   "final_score": <0-100>,
   "verdict": "strong_hire"|"hire"|"borderline"|"no_hire",
-  "verdict_reason": "<paragraph 1: what the candidate did well with specific citations from the transcript> <paragraph 2: the 2-3 most important gaps with specific examples> <paragraph 3: the single most impactful thing they should study or practise before their next interview>",
+  "verdict_reason": "<two or three sentences explaining the decision using evidence from this interview>",
+  "feedback": {
+    "strengths": ["<up to three specific strengths supported by the transcript, or an empty list>"],
+    "improvements": ["<up to three specific gaps, each with an actionable improvement>"],
+    "next_step": "<one concrete exercise to practise next>"
+  },
   "dimension_scores": {
     "<criterion_1>": <0-100>,
     "<criterion_2>": <0-100>,
@@ -464,17 +476,17 @@ func interviewerToolsCached() []anthropic.ToolUnionParam {
 // last message. Returns the trigger reason or "" if no explicit signal.
 //
 // False-positive reduction:
-//   1. Strip the session-state wrapper we inject as a prefix on the latest
-//      user message — those tags contain phase/time metadata that might
-//      include keyword fragments.
-//   2. Reject very long messages (>80 words) — long messages are answers,
-//      not advance signals; "let's start with X, and then Y..." should never
-//      trigger an advance.
-//   3. Require signals at the START or END of the message (within 60 chars
-//      of either edge) — "I have no questions about latency, but..." should
-//      not match, while "no more questions, let's move on" should.
-//   4. Apply phase-specific filters — only allow signals appropriate to the
-//      current phase. (e.g. "let's start" only valid in clarification)
+//  1. Strip the session-state wrapper we inject as a prefix on the latest
+//     user message — those tags contain phase/time metadata that might
+//     include keyword fragments.
+//  2. Reject very long messages (>80 words) — long messages are answers,
+//     not advance signals; "let's start with X, and then Y..." should never
+//     trigger an advance.
+//  3. Require signals at the START or END of the message (within 60 chars
+//     of either edge) — "I have no questions about latency, but..." should
+//     not match, while "no more questions, let's move on" should.
+//  4. Apply phase-specific filters — only allow signals appropriate to the
+//     current phase. (e.g. "let's start" only valid in clarification)
 func detectExplicitPhaseAdvance(history []InterviewMessage) string {
 	var last string
 	for i := len(history) - 1; i >= 0; i-- {
@@ -662,9 +674,7 @@ func (c *Client) StreamInterviewResponse(
 	// tool call per turn in this design.
 	tools := interviewerToolsCached() // cached so the tool schema doesn't recharge every turn
 	for iter := 0; iter < 3; iter++ {
-		// Context cancellation check between iterations. If the SSE client
-		// disconnected (browser navigated away, tab closed), don't waste
-		// tokens on another Claude call that nobody will read.
+		// Check the bounded interview operation deadline between model calls.
 		if err := ctx.Err(); err != nil {
 			return totalTokens, fmt.Errorf("interview stream cancelled: %w", err)
 		}
@@ -736,7 +746,7 @@ func (c *Client) StreamInterviewResponse(
 			if !ok {
 				continue
 			}
-			slog.Info("interview tool_use", "name", tu.Name, "input", tu.JSON.Input.Raw())
+			slog.Debug("interview tool call", "name", tu.Name)
 			// Per-response advance cap: once we've advanced phase in this
 			// response, force any subsequent advance_phase calls to error.
 			if tu.Name == "advance_phase" && advanceUsedThisResponse {
@@ -749,7 +759,7 @@ func (c *Client) StreamInterviewResponse(
 				toolFiredPhaseAdvance = true
 				advanceUsedThisResponse = true
 			}
-			slog.Info("interview tool_result", "name", tu.Name, "isError", isError, "result", result, "newPhase", currentPhase)
+			slog.Debug("interview tool result", "name", tu.Name, "is_error", isError, "phase", currentPhase)
 			toolResults = append(toolResults, anthropic.NewToolResultBlock(tu.ID, result, isError))
 		}
 		msgs = append(msgs, anthropic.NewUserMessage(toolResults...))
@@ -893,12 +903,40 @@ func (c *Client) GenerateVerdict(ctx context.Context, pc ProblemContext, history
 	raw = strings.TrimSuffix(raw, "```")
 	raw = strings.TrimSpace(raw)
 
-	var result VerdictResult
-	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+	var decoded struct {
+		VerdictResult
+		Score *int `json:"final_score"`
+	}
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
 		return nil, fmt.Errorf("parse verdict json: %w", err)
 	}
+	if decoded.Score == nil {
+		return nil, fmt.Errorf("verdict missing final score")
+	}
 
-	result.Score = max(0, min(result.Score, 100))
+	result := decoded.VerdictResult
+	result.Score = max(0, min(*decoded.Score, 100))
+	switch {
+	case result.Score >= 85:
+		result.Verdict = "strong_hire"
+	case result.Score >= 65:
+		result.Verdict = "hire"
+	case result.Score >= 45:
+		result.Verdict = "borderline"
+	default:
+		result.Verdict = "no_hire"
+	}
+	for criterion, score := range result.DimensionScores {
+		result.DimensionScores[criterion] = max(0, min(score, 100))
+	}
+	if feedback := result.Feedback; feedback != nil {
+		feedback.Strengths = compactFeedback(feedback.Strengths)
+		feedback.Improvements = compactFeedback(feedback.Improvements)
+		feedback.NextStep = strings.TrimSpace(feedback.NextStep)
+		if len(feedback.Strengths) == 0 && len(feedback.Improvements) == 0 && feedback.NextStep == "" {
+			result.Feedback = nil
+		}
+	}
 	logUsage("interview.verdict", msg.Usage)
 	result.TokensUsed = weightedTokens(
 		int(msg.Usage.InputTokens),
@@ -907,4 +945,17 @@ func (c *Client) GenerateVerdict(ctx context.Context, pc ProblemContext, history
 		int(msg.Usage.CacheCreationInputTokens),
 	)
 	return &result, nil
+}
+
+func compactFeedback(items []string) []string {
+	out := make([]string, 0, min(3, len(items)))
+	for _, item := range items {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+			if len(out) == 3 {
+				break
+			}
+		}
+	}
+	return out
 }

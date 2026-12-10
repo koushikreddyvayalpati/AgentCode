@@ -2,6 +2,7 @@ package problems
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -61,6 +62,9 @@ func (s *Service) localGet(key string) ([]byte, bool) {
 
 func (s *Service) localSet(key string, data []byte, ttl time.Duration) {
 	s.localMu.Lock()
+	if len(s.local) >= 512 {
+		clear(s.local)
+	}
 	s.local[key] = localEntry{data: data, expiresAt: time.Now().Add(ttl)}
 	s.localMu.Unlock()
 }
@@ -69,9 +73,8 @@ func (s *Service) localSet(key string, data []byte, ttl time.Duration) {
 // viewer at a given filter combo. At 10M users, this collapses 10M cache
 // entries → ~50 entries (one per filter combo × pagination offset).
 func globalListCacheKey(params ListParams) string {
-	return fmt.Sprintf("cache:problems:global:%s:%s:%s:%s:%d:%d",
-		params.Difficulty, params.Category, params.Company,
-		params.Search, params.Limit, params.Offset)
+	filters, _ := json.Marshal(params)
+	return fmt.Sprintf("cache:problems:global:v2:%x", sha256.Sum256(filters))
 }
 
 // userStatsCacheKey is per-user. Hits Redis as a small (1-3 KB) blob keyed
@@ -89,8 +92,8 @@ const userStatsCacheTTL = 60 * time.Second
 // List composes the global problem catalogue with the viewer's per-user
 // overlay (solved, best_score). Two independent caches:
 //
-//   1. Global list (shared across all users)  — long TTL, big cache hit %
-//   2. User stats (per-user)                  — short TTL, tiny payload
+//  1. Global list (shared across all users)  — long TTL, big cache hit %
+//  2. User stats (per-user)                  — short TTL, tiny payload
 //
 // This is the "fragment cache + viewer state" pattern used by LinkedIn /
 // Twitter / Facebook feeds at billion-user scale. Total cost per request:
@@ -125,7 +128,7 @@ func (s *Service) List(ctx context.Context, params ListParams, userID string) ([
 	for i, p := range items {
 		if st, ok := stats[p.ID]; ok {
 			solved := st.Solved
-			best   := int(st.BestScore)
+			best := int(st.BestScore)
 			p.Solved = &solved
 			p.BestScore = &best
 		}

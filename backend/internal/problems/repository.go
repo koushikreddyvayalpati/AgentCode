@@ -42,8 +42,14 @@ func (r *Repository) ListGlobal(ctx context.Context, params ListParams) ([]Probl
 	if params.Category != "" {
 		where += " AND pr.category = " + addArg(params.Category) + "::problem_category"
 	}
+	if params.ProblemType != "" {
+		where += " AND pr.problem_type = " + addArg(params.ProblemType) + "::problem_type"
+	}
+	if params.FreeOnly {
+		where += " AND pr.tier_required = 'free'"
+	}
 	if params.Company != "" {
-		where += " AND " + addArg(params.Company) + " = ANY(pr.company_tags)"
+		where += " AND pr.company_tags @> ARRAY[" + addArg(params.Company) + "]::text[]"
 	}
 	if params.Search != "" {
 		where += " AND pr.title ILIKE " + addArg("%"+params.Search+"%")
@@ -68,7 +74,7 @@ func (r *Repository) ListGlobal(ctx context.Context, params ListParams) ([]Probl
 		       pr.solve_count, pr.attempt_count, pr.avg_score
 		FROM problems pr
 		%s
-		ORDER BY pr.sort_order ASC, pr.created_at ASC
+		ORDER BY pr.sort_order ASC, pr.created_at ASC, pr.id ASC
 		LIMIT %s OFFSET %s
 	`, where, limitArg, offsetArg)
 

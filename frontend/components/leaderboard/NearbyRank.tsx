@@ -14,19 +14,24 @@ export default function NearbyRank() {
 
   const [data, setData] = useState<NearbyRankData | null>(null)
   const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+  const [retry, setRetry] = useState(0)
 
   useEffect(() => {
+    setData(null)
+    setFailed(false)
     if (!token) { setLoading(false); return }
-    let cancelled = false
-    leaderboard.nearby(token)
-      .then(d => { if (!cancelled) setData(d) })
-      .catch(console.error)
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
-  }, [token])
+    setLoading(true)
+    const controller = new AbortController()
+    leaderboard.nearby(token, controller.signal)
+      .then(d => { if (!controller.signal.aborted) setData(d) })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [token, retry])
 
   const allEntries = useMemo<EntryWithMe[]>(() => {
-    if (!data) return []
+    if (!data || data.me.rank < 1) return []
     return [...(data.above ?? []), { ...data.me, isMe: true }, ...(data.below ?? [])]
   }, [data])
 
@@ -36,7 +41,7 @@ export default function NearbyRank() {
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface-2)]">
         <span className="text-xs uppercase tracking-wider text-[var(--text-2)] font-semibold">Your rank</span>
         {data?.me && (
-          <span className="text-sm font-bold tabular-nums text-[var(--text)]">#{data.me.rank}</span>
+          <span className="text-sm font-bold tabular-nums text-[var(--text)]">{data.me.rank > 0 ? `#${data.me.rank.toLocaleString()}` : 'Unranked'}</span>
         )}
       </div>
 
@@ -60,9 +65,13 @@ export default function NearbyRank() {
             </div>
           ))}
         </div>
-      ) : !data ? (
+      ) : failed ? (
+        <div role="alert" className="px-4 py-6 text-center text-xs">
+          Couldn’t load your rank. <button className="underline" onClick={() => setRetry(value => value + 1)}>Try again</button>
+        </div>
+      ) : !data || data.me.rank < 1 ? (
         <div className="px-4 py-6 text-center">
-          <p className="text-xs text-[var(--text-3)]">Submit a problem to get ranked.</p>
+          <p className="text-xs text-[var(--text-3)]">Your rank appears after your first graded submission and the next rank refresh.</p>
         </div>
       ) : (
         <div className="divide-y divide-[var(--border)]">
@@ -76,11 +85,11 @@ export default function NearbyRank() {
               }`}
             >
               <span
-                className={`text-xs tabular-nums w-8 shrink-0 ${
+                className={`text-xs tabular-nums min-w-[8ch] shrink-0 ${
                   entry.isMe ? 'text-[var(--brand)] font-bold' : 'text-[var(--text-3)]'
                 }`}
               >
-                #{entry.rank}
+                #{entry.rank.toLocaleString()}
               </span>
               <div className="w-6 h-6 rounded-full bg-[var(--surface-2)] overflow-hidden shrink-0 border border-[var(--border)]">
                 {entry.avatar_url && (

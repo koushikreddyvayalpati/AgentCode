@@ -49,7 +49,7 @@ export const metadata: Metadata = {
   },
   openGraph: {
     title: 'AgentCode — Practice Agentic AI Interviews',
-    description: 'Practice real agentic AI interview problems with AI evaluation. 20 mock interviews/month for $19. Not just reading — actually practicing.',
+    description: 'Practice agentic AI interview problems with AI feedback. Start with two free mock interviews per month.',
     type: 'website',
     siteName: 'AgentCode',
     url: SITE_URL,
@@ -61,7 +61,7 @@ export const metadata: Metadata = {
   twitter: {
     card: 'summary_large_image',
     title: 'AgentCode — Practice Agentic AI Interviews',
-    description: 'Practice real agentic AI interview problems with AI evaluation. 20 mock interviews/month for $19.',
+    description: 'Practice agentic AI interview problems with AI feedback. Start with two free mock interviews per month.',
     // twitter:image is auto-detected from app/twitter-image.tsx.
   },
 }

@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/agentcode/backend/pkg/cache"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 )
 
 // localCacheTTL is how long a leaderboard page is served from in-process memory
@@ -41,23 +43,6 @@ type DailyEntry struct {
 	SubmittedAt string `json:"submitted_at"`
 }
 
-// profilesHashKey holds all cached user profiles in a single Redis hash, keyed
-// by user ID. Using one hash instead of N keys (the previous "user:profile:{id}"
-// pattern) replaces N×SET + N×EXPIRE per leaderboard sync with N×HSET + 1×EXPIRE,
-// roughly halving the per-sync Redis command count and eliminating EXPIRE churn.
-const profilesHashKey = "user:profiles"
-
-// CachedProfile is stored as a hash field on profilesHashKey.
-// It carries the fields needed to hydrate LeaderboardEntry from a ZSET lookup.
-type CachedProfile struct {
-	ID             string `json:"id"`
-	Username       string `json:"username"`
-	AvatarURL      string `json:"avatar_url"`
-	Tier           string `json:"tier"`
-	ProblemsSolved int    `json:"problems_solved"`
-	StreakDays     int    `json:"streak_days"`
-}
-
 // DailyChallenge holds today's featured problem metadata.
 type DailyChallenge struct {
 	ID            string  `json:"id"`
@@ -80,9 +65,7 @@ type NearbyRank struct {
 	Below []LeaderboardEntry `json:"below"`
 }
 
-// localCacheEntry is one slot in the in-process LRU. A small RWMutex-guarded
-// map is sufficient — leaderboard pagination is bounded (limit ≤ 100, a few
-// offsets), so the map never holds more than a handful of entries.
+// localCacheEntry is a short-lived page shared within an API replica.
 type localCacheEntry struct {
 	data      []LeaderboardEntry
 	expiresAt time.Time
@@ -97,6 +80,7 @@ type Service struct {
 	// consulted only when the local entry is missing or expired.
 	localCacheMu sync.RWMutex
 	localCache   map[string]localCacheEntry
+	pageLoads    singleflight.Group
 }
 
 func NewService(db *pgxpool.Pool, rdb *redis.Client) *Service {
@@ -124,6 +108,9 @@ func (s *Service) getLocal(key string) ([]LeaderboardEntry, bool) {
 // setLocal stores a page with a fixed TTL. Replaces any prior entry.
 func (s *Service) setLocal(key string, entries []LeaderboardEntry) {
 	s.localCacheMu.Lock()
+	if len(s.localCache) >= 128 {
+		clear(s.localCache)
+	}
 	s.localCache[key] = localCacheEntry{
 		data:      entries,
 		expiresAt: time.Now().Add(localCacheTTL),
@@ -131,217 +118,79 @@ func (s *Service) setLocal(key string, entries []LeaderboardEntry) {
 	s.localCacheMu.Unlock()
 }
 
-// getCachedProfileBatch fetches profiles for multiple user IDs in one Redis MGET.
-// For any miss it falls back to a single DB query (IN clause), caches results.
-// This replaces the previous per-user getCachedProfile loop — at 100-entry leaderboard
-// pages the old pattern issued 100 sequential Redis round-trips; MGET is 1.
-func (s *Service) getCachedProfileBatch(ctx context.Context, userIDs []string) (map[string]*CachedProfile, error) {
-	if len(userIDs) == 0 {
-		return nil, nil
-	}
-
-	// Single HMGET against the profiles hash — replaces N-key MGET for slightly
-	// better Redis-side memory locality and avoids polluting the keyspace with
-	// thousands of "user:profile:{id}" entries.
-	vals, err := s.rdb.HMGet(ctx, profilesHashKey, userIDs...).Result()
-	profiles := make(map[string]*CachedProfile, len(userIDs))
-	var missIDs []string
-
-	if err == nil {
-		for i, v := range vals {
-			if s, ok := v.(string); ok && s != "" {
-				var p CachedProfile
-				if json.Unmarshal([]byte(s), &p) == nil {
-					profiles[userIDs[i]] = &p
-					continue
-				}
-			}
-			missIDs = append(missIDs, userIDs[i])
-		}
-	} else {
-		// Redis unavailable — fall back to DB for all IDs.
-		// Log so Redis degradation is visible before it cascades to DB overload.
-		slog.Warn("leaderboard: Redis MGET failed, falling back to DB", "err", err, "user_count", len(userIDs))
-		missIDs = userIDs
-	}
-
-	if len(missIDs) == 0 {
-		return profiles, nil
-	}
-
-	// Build parameterised IN clause for DB fallback
-	placeholders := make([]string, len(missIDs))
-	args := make([]any, len(missIDs))
-	for i, id := range missIDs {
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
-		args[i] = id
-	}
-	query := fmt.Sprintf(`
-		SELECT id, username, avatar_url, tier, problems_solved, streak_days
-		FROM users WHERE id IN (%s)
-	`, joinStrings(placeholders, ","))
-
-	rows, qErr := s.db.Query(ctx, query, args...)
-	if qErr != nil {
-		return profiles, nil // return whatever we got from cache; don't fail the whole page
-	}
-	defer rows.Close()
-
-	pipe := s.rdb.Pipeline()
-	for rows.Next() {
-		var p CachedProfile
-		if rows.Scan(&p.ID, &p.Username, &p.AvatarURL, &p.Tier, &p.ProblemsSolved, &p.StreakDays) == nil {
-			profiles[p.ID] = &p
-			if b, mErr := json.Marshal(p); mErr == nil {
-				pipe.HSet(ctx, profilesHashKey, p.ID, b)
-			}
-		}
-	}
-	// Single TTL refresh on the hash — replaces N per-key EXPIREs.
-	pipe.Expire(ctx, profilesHashKey, 15*time.Minute)
-	if _, err := pipe.Exec(ctx); err != nil {
-		// Non-fatal: cache write failure means next request hits DB instead.
-		// Log at Warn so Redis degradation is visible before it cascades to DB overload.
-		slog.Warn("leaderboard profile cache write failed", "err", err)
-	}
-	return profiles, nil
-}
-
-func joinStrings(ss []string, sep string) string {
-	result := ""
-	for i, s := range ss {
-		if i > 0 {
-			result += sep
-		}
-		result += s
-	}
-	return result
-}
-
-// getCachedProfile — kept for single-user lookups (GetNearby "me" row, etc.)
-func (s *Service) getCachedProfile(ctx context.Context, userID string) (*CachedProfile, error) {
-	m, err := s.getCachedProfileBatch(ctx, []string{userID})
-	if err != nil || m[userID] == nil {
-		return nil, fmt.Errorf("profile not found for %s", userID)
-	}
-	return m[userID], nil
-}
-
-// maxLeaderboardOffset caps pagination depth. Unbounded offsets would let
-// arbitrary query params (a) inflate the L1 cache map without limit and
-// (b) force deep ZSET range reads — O(log N + offset + limit) each.
-// No legitimate client pages past the top 10k.
 const maxLeaderboardOffset = 10_000
 
-// GetGlobal returns the global leaderboard. Reads from Redis ZSET for O(log N + limit)
-// performance, falls back to Postgres view if ZSET is empty.
+const rankFields = `global_rank, username, COALESCE(avatar_url, ''), tier, total_score, problems_solved, streak_days`
+
+func readRankEntries(rows pgx.Rows) ([]LeaderboardEntry, error) {
+	defer rows.Close()
+	entries := []LeaderboardEntry{}
+	for rows.Next() {
+		var e LeaderboardEntry
+		if err := rows.Scan(&e.Rank, &e.Username, &e.AvatarURL, &e.Tier, &e.TotalScore, &e.ProblemsSolved, &e.StreakDays); err != nil {
+			return nil, fmt.Errorf("scan rank: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}
+
+// The rank stored by PostgreSQL is the same rank shown by profiles and nearby.
+// Redis caches requested pages, with no per-user mirror to refresh or hydrate.
 func (s *Service) GetGlobal(ctx context.Context, limit, offset int) ([]LeaderboardEntry, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 100
 	}
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > maxLeaderboardOffset {
-		offset = maxLeaderboardOffset
-	}
-
-	// L1 key is version-less: after an invalidation, other pods serve at most
-	// localCacheTTL (5s) of staleness — the same bound the design always had.
-	localKey := fmt.Sprintf("cache:leaderboard:global:%d:%d", limit, offset)
-
-	// L1: in-process cache (5s TTL). Sub-ms, zero network.
-	// 99% of polls hit this layer at typical traffic.
+	offset = min(max(0, offset), maxLeaderboardOffset)
+	localKey := fmt.Sprintf("global:%d:%d", limit, offset)
 	if entries, ok := s.getLocal(localKey); ok {
 		return entries, nil
 	}
 
-	// L2 key embeds the invalidation version: a single INCR orphans every
-	// cached page (they age out via TTL) instead of a Redis-blocking KEYS scan.
-	// The version GET only runs on L1 miss — once per 5s per page per pod.
-	ver := cache.LeaderboardVersion(ctx, s.rdb)
-	cacheKey := fmt.Sprintf("cache:leaderboard:global:v%s:%d:%d", ver, limit, offset)
-
-	// L2: Redis cache (5min TTL). One WAN round-trip.
-	if cached, err := s.rdb.Get(ctx, cacheKey).Bytes(); err == nil {
-		var entries []LeaderboardEntry
-		if json.Unmarshal(cached, &entries) == nil {
-			s.setLocal(localKey, entries)
+	ch := s.pageLoads.DoChan(localKey, func() (any, error) {
+		if entries, ok := s.getLocal(localKey); ok {
 			return entries, nil
 		}
-	}
-
-	// Try Redis ZSET — O(log N + limit), target <10ms
-	start := int64(offset)
-	stop := int64(offset + limit - 1)
-	results, zErr := s.rdb.ZRevRangeWithScores(ctx, "leaderboard:global", start, stop).Result()
-	if zErr == nil && len(results) > 0 {
-		// Collect all user IDs, then batch-fetch profiles in one MGET
-		userIDs := make([]string, 0, len(results))
-		scores := make(map[string]float64, len(results))
-		for _, z := range results {
-			if id, ok := z.Member.(string); ok {
-				userIDs = append(userIDs, id)
-				scores[id] = z.Score
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		ver := cache.LeaderboardVersion(ctx, s.rdb)
+		key := fmt.Sprintf("cache:leaderboard:page:v2:%s:%d:%d", ver, limit, offset)
+		if b, err := s.rdb.Get(ctx, key).Bytes(); err == nil {
+			var entries []LeaderboardEntry
+			if json.Unmarshal(b, &entries) == nil && entries != nil {
+				s.setLocal(localKey, entries)
+				return entries, nil
 			}
 		}
-		profiles, _ := s.getCachedProfileBatch(ctx, userIDs)
-
-		entries := make([]LeaderboardEntry, 0, len(userIDs))
-		for i, id := range userIDs {
-			p, ok := profiles[id]
-			if !ok {
-				continue
-			}
-			entries = append(entries, LeaderboardEntry{
-				Rank:           offset + i + 1,
-				Username:       p.Username,
-				AvatarURL:      p.AvatarURL,
-				Tier:           p.Tier,
-				TotalScore:     int(scores[id]),
-				ProblemsSolved: p.ProblemsSolved,
-				StreakDays:     p.StreakDays,
-			})
+		rows, err := s.db.Query(ctx, `SELECT `+rankFields+`
+			FROM users WHERE global_rank > 0 ORDER BY global_rank LIMIT $1 OFFSET $2`, limit, offset)
+		if err != nil {
+			return nil, fmt.Errorf("query leaderboard: %w", err)
 		}
-		if len(entries) > 0 {
-			if b, err := json.Marshal(entries); err == nil {
-				s.rdb.Set(ctx, cacheKey, b, 5*time.Minute)
-			}
-			s.setLocal(localKey, entries)
-			return entries, nil
+		entries, err := readRankEntries(rows)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	// Fall back to Postgres view
-	rows, err := s.db.Query(ctx, `
-		SELECT global_rank, username, avatar_url, tier, total_score, problems_solved, streak_days
-		FROM leaderboard
-		LIMIT $1 OFFSET $2
-	`, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("query leaderboard: %w", err)
-	}
-	defer rows.Close()
-
-	var entries []LeaderboardEntry
-	for rows.Next() {
-		var e LeaderboardEntry
-		if err := rows.Scan(&e.Rank, &e.Username, &e.AvatarURL, &e.Tier, &e.TotalScore, &e.ProblemsSolved, &e.StreakDays); err != nil {
-			return nil, fmt.Errorf("scan leaderboard: %w", err)
+		if b, marshalErr := json.Marshal(entries); marshalErr == nil {
+			_ = s.rdb.Set(ctx, key, b, time.Minute).Err()
 		}
-		entries = append(entries, e)
+		s.setLocal(localKey, entries)
+		return entries, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-ch:
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		return result.Val.([]LeaderboardEntry), nil
 	}
-
-	if b, err := json.Marshal(entries); err == nil {
-		s.rdb.Set(ctx, cacheKey, b, 5*time.Minute)
-	}
-	s.setLocal(localKey, entries)
-	return entries, rows.Err()
 }
 
 func (s *Service) GetDaily(ctx context.Context) ([]DailyEntry, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT rank, score, username, avatar_url, tier, submitted_at
+		SELECT rank, score, username, COALESCE(avatar_url, ''), tier, submitted_at
 		FROM daily_leaderboard
 		WHERE challenge_date = CURRENT_DATE
 		LIMIT 100
@@ -408,145 +257,69 @@ func (s *Service) GetDailyProblem(ctx context.Context) (*DailyChallenge, error) 
 	return &dc, nil
 }
 
-// GetNearby returns the current user's rank with 2 users above and below.
-// Result is cached per-user for 30 seconds — short enough that a score change
-// is visible quickly, long enough to absorb rapid dashboard refreshes.
+// A single statement gets the current user and two neighbors on either side.
+// The bounded index probes handle gaps left by deleted accounts.
 func (s *Service) GetNearby(ctx context.Context, userID string) (*NearbyRank, error) {
-	cacheKey := "cache:nearby:" + userID
-	if b, err := s.rdb.Get(ctx, cacheKey).Bytes(); err == nil {
-		var nr NearbyRank
-		if json.Unmarshal(b, &nr) == nil {
-			return &nr, nil
+	ver := cache.LeaderboardVersion(ctx, s.rdb)
+	key := "cache:leaderboard:nearby:v2:" + ver + ":" + userID
+	if b, err := s.rdb.Get(ctx, key).Bytes(); err == nil {
+		var result NearbyRank
+		if json.Unmarshal(b, &result) == nil {
+			return &result, nil
 		}
 	}
 
-	nr, err := s.getNearbyUncached(ctx, userID)
+	rows, err := s.db.Query(ctx, `WITH me AS MATERIALIZED (SELECT * FROM users WHERE id = $1),
+		above AS (
+			SELECT u.* FROM me CROSS JOIN LATERAL (
+				SELECT * FROM users WHERE global_rank > 0 AND global_rank < me.global_rank
+				ORDER BY global_rank DESC LIMIT 2
+			) u
+		), below AS (
+			SELECT u.* FROM me CROSS JOIN LATERAL (
+				SELECT * FROM users WHERE global_rank > 0 AND global_rank > me.global_rank AND me.global_rank > 0
+				ORDER BY global_rank LIMIT 2
+			) u
+		)
+		SELECT `+rankFields+`, true FROM me
+		UNION ALL SELECT `+rankFields+`, false FROM above
+		UNION ALL SELECT `+rankFields+`, false FROM below
+		ORDER BY global_rank`, userID)
 	if err != nil {
-		return nil, err
-	}
-
-	if b, err := json.Marshal(nr); err == nil {
-		s.rdb.Set(ctx, cacheKey, b, 30*time.Second)
-	}
-	return nr, nil
-}
-
-func (s *Service) getNearbyUncached(ctx context.Context, userID string) (*NearbyRank, error) {
-	rank, rankErr := s.rdb.ZRevRank(ctx, "leaderboard:global", userID).Result()
-	if rankErr != nil {
-		return s.getNearbyFromDB(ctx, userID)
-	}
-
-	score, _ := s.rdb.ZScore(ctx, "leaderboard:global", userID).Result()
-
-	profile, profileErr := s.getCachedProfile(ctx, userID)
-	if profileErr != nil {
-		return s.getNearbyFromDB(ctx, userID)
-	}
-
-	me := LeaderboardEntry{
-		Rank:           int(rank) + 1,
-		Username:       profile.Username,
-		AvatarURL:      profile.AvatarURL,
-		Tier:           profile.Tier,
-		TotalScore:     int(score),
-		ProblemsSolved: profile.ProblemsSolved,
-		StreakDays:     profile.StreakDays,
-	}
-
-	var above []LeaderboardEntry
-	if rank > 0 {
-		aboveStart := max(int64(0), rank-2)
-		above, _ = s.getNearbyFromRedis(ctx, aboveStart, rank-1)
-	}
-	below, _ := s.getNearbyFromRedis(ctx, rank+1, rank+2)
-
-	return &NearbyRank{Me: me, Above: above, Below: below}, nil
-}  // end getNearbyUncached
-
-func (s *Service) getNearbyFromRedis(ctx context.Context, start, stop int64) ([]LeaderboardEntry, error) {
-	if start > stop {
-		return nil, nil
-	}
-	results, err := s.rdb.ZRevRangeWithScores(ctx, "leaderboard:global", start, stop).Result()
-	if err != nil {
-		return nil, err
-	}
-
-	userIDs := make([]string, 0, len(results))
-	scores := make(map[string]float64, len(results))
-	for _, z := range results {
-		if id, ok := z.Member.(string); ok {
-			userIDs = append(userIDs, id)
-			scores[id] = z.Score
-		}
-	}
-	profiles, _ := s.getCachedProfileBatch(ctx, userIDs)
-
-	entries := make([]LeaderboardEntry, 0, len(userIDs))
-	for i, id := range userIDs {
-		p, ok := profiles[id]
-		if !ok {
-			continue
-		}
-		entries = append(entries, LeaderboardEntry{
-			Rank:           int(start) + i + 1,
-			Username:       p.Username,
-			AvatarURL:      p.AvatarURL,
-			Tier:           p.Tier,
-			TotalScore:     int(scores[id]),
-			ProblemsSolved: p.ProblemsSolved,
-			StreakDays:     p.StreakDays,
-		})
-	}
-	return entries, nil
-}
-
-func (s *Service) getNearbyFromDB(ctx context.Context, userID string) (*NearbyRank, error) {
-	var me LeaderboardEntry
-	err := s.db.QueryRow(ctx, `
-		SELECT global_rank, username, avatar_url, tier, total_score, problems_solved, streak_days
-		FROM leaderboard WHERE id = $1
-	`, userID).Scan(&me.Rank, &me.Username, &me.AvatarURL, &me.Tier, &me.TotalScore, &me.ProblemsSolved, &me.StreakDays)
-	if err != nil {
-		return nil, fmt.Errorf("get my rank: %w", err)
-	}
-
-	above, err := s.getNearbyRangeFromDB(ctx, me.Rank-2, me.Rank-1, userID)
-	if err != nil {
-		return nil, err
-	}
-	below, err := s.getNearbyRangeFromDB(ctx, me.Rank+1, me.Rank+2, userID)
-	if err != nil {
-		return nil, err
-	}
-	return &NearbyRank{Me: me, Above: above, Below: below}, nil
-}
-
-func (s *Service) getNearbyRangeFromDB(ctx context.Context, from, to int, excludeUserID string) ([]LeaderboardEntry, error) {
-	if from < 1 {
-		from = 1
-	}
-	rows, err := s.db.Query(ctx, `
-		SELECT global_rank, username, avatar_url, tier, total_score, problems_solved, streak_days
-		FROM leaderboard
-		WHERE global_rank BETWEEN $1 AND $2 AND id != $3
-		ORDER BY global_rank
-	`, from, to, excludeUserID)
-	if err != nil {
-		return nil, fmt.Errorf("nearby range query: %w", err)
+		return nil, fmt.Errorf("get nearby ranks: %w", err)
 	}
 	defer rows.Close()
-
-	var entries []LeaderboardEntry
+	result := &NearbyRank{Above: []LeaderboardEntry{}, Below: []LeaderboardEntry{}}
+	var neighbors []LeaderboardEntry
 	for rows.Next() {
 		var e LeaderboardEntry
-		if err := rows.Scan(&e.Rank, &e.Username, &e.AvatarURL, &e.Tier, &e.TotalScore, &e.ProblemsSolved, &e.StreakDays); err != nil {
-			return nil, fmt.Errorf("scan nearby: %w", err)
+		var own bool
+		if err := rows.Scan(&e.Rank, &e.Username, &e.AvatarURL, &e.Tier, &e.TotalScore, &e.ProblemsSolved, &e.StreakDays, &own); err != nil {
+			return nil, fmt.Errorf("scan nearby rank: %w", err)
 		}
-		entries = append(entries, e)
+		if own {
+			result.Me = e
+		} else {
+			neighbors = append(neighbors, e)
+		}
 	}
-	return entries, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if result.Me.Username == "" {
+		return nil, pgx.ErrNoRows
+	}
+	for _, neighbor := range neighbors {
+		if neighbor.Rank < result.Me.Rank {
+			result.Above = append(result.Above, neighbor)
+		} else {
+			result.Below = append(result.Below, neighbor)
+		}
+	}
+	if b, err := json.Marshal(result); err == nil {
+		_ = s.rdb.Set(ctx, key, b, 30*time.Second).Err()
+	}
+	return result, nil
 }
 
 // EnsureTodaysDailyChallenge picks a random non-archived problem and inserts
@@ -592,138 +365,14 @@ func (s *Service) EnsureTodaysDailyChallenge(ctx context.Context) error {
 	return nil
 }
 
-// InvalidateCache invalidates all cached leaderboard pages. Called after a
-// submission completes so the next /api/v1/leaderboard read returns fresh data
-// including the user's just-updated total_score.
-//
-// O(1): a single INCR on the version counter orphans every cached page, which
-// then ages out via its own TTL. (The previous KEYS scan was O(keyspace) and
-// blocked Redis — single-threaded — for the entire sweep.) This pod's L1 is
-// cleared immediately; other pods' L1 expires within localCacheTTL (5s).
-func (s *Service) InvalidateCache(ctx context.Context) error {
-	s.localCacheMu.Lock()
-	s.localCache = make(map[string]localCacheEntry)
-	s.localCacheMu.Unlock()
-	return cache.BumpLeaderboardVersion(ctx, s.rdb)
-}
-
-// RecalculateRanks invokes the SQL function that updates users.global_rank
-// for every user based on total_score DESC. Run BEFORE SyncToRedis so the
-// rank values stored in the users table are fresh when the leaderboard is
-// queried. Without this, every user shows rank #0.
-//
-// O(N log N) full table sort + N updates inside a transaction. Acceptable
-// at MVP scale; for 1M+ users we'd switch to ROW_NUMBER() OVER (ORDER BY
-// total_score DESC) using a partial index.
+// RecalculateRanks updates the PostgreSQL snapshot and invalidates Redis pages
+// only after the ranking statement commits.
 func (s *Service) RecalculateRanks(ctx context.Context) error {
 	if _, err := s.db.Exec(ctx, `SELECT recalculate_global_ranks()`); err != nil {
 		return fmt.Errorf("recalculate global ranks: %w", err)
 	}
-	return nil
-}
-
-// SyncToRedis syncs user scores to the "leaderboard:global" ZSET and caches user profiles.
-// On first run (ZSET absent), performs a full sync. Subsequently, only syncs users
-// updated in the last 11 minutes (incremental) — safe for 10M users at scale.
-func (s *Service) SyncToRedis(ctx context.Context) error {
-	exists, err := s.rdb.Exists(ctx, "leaderboard:global").Result()
-	if err != nil {
-		return fmt.Errorf("check zset exists: %w", err)
-	}
-
-	var query string
-	var args []any
-
-	if exists == 0 {
-		slog.Info("leaderboard: performing full sync to Redis")
-		query = `
-			SELECT id, username, avatar_url, tier, total_score, problems_solved, streak_days
-			FROM users
-			ORDER BY total_score DESC
-		`
-	} else {
-		// Incremental: only users whose scores changed in the last cron interval.
-		// Use 25 min window (cron runs every 10 min) to tolerate one missed run.
-		since := time.Now().Add(-25 * time.Minute)
-		query = `
-			SELECT id, username, avatar_url, tier, total_score, problems_solved, streak_days
-			FROM users
-			WHERE updated_at > $1
-			ORDER BY total_score DESC
-		`
-		args = []any{since}
-	}
-
-	rows, err := s.db.Query(ctx, query, args...)
-	if err != nil {
-		return fmt.Errorf("query users for sync: %w", err)
-	}
-	defer rows.Close()
-
-	// syncBatchSize bounds pipeline memory: 2 commands per user, flushed every
-	// 1000 users. Without chunking, a full sync buffers every command in
-	// process memory before one giant Exec — at millions of users that OOMs
-	// the worker and stalls Redis with a single multi-million-command burst.
-	const syncBatchSize = 1000
-
-	pipe := s.rdb.Pipeline()
-	count := 0
-
-	for rows.Next() {
-		var (
-			id             string
-			username       string
-			avatarURL      string
-			tier           string
-			totalScore     int
-			problemsSolved int
-			streakDays     int
-		)
-		if err := rows.Scan(&id, &username, &avatarURL, &tier, &totalScore, &problemsSolved, &streakDays); err != nil {
-			return fmt.Errorf("scan user: %w", err)
-		}
-
-		// ZADD updates the score for existing members — no DEL needed
-		pipe.ZAdd(ctx, "leaderboard:global", redis.Z{Score: float64(totalScore), Member: id})
-
-		// Cache user profile for leaderboard hydration
-		profile := CachedProfile{
-			ID:             id,
-			Username:       username,
-			AvatarURL:      avatarURL,
-			Tier:           tier,
-			ProblemsSolved: problemsSolved,
-			StreakDays:     streakDays,
-		}
-		if b, err := json.Marshal(profile); err == nil {
-			// HSet on the shared profiles hash — no per-key EXPIRE needed.
-			pipe.HSet(ctx, profilesHashKey, id, b)
-		}
-		count++
-
-		if count%syncBatchSize == 0 {
-			if _, err := pipe.Exec(ctx); err != nil {
-				return fmt.Errorf("sync pipeline batch: %w", err)
-			}
-			pipe = s.rdb.Pipeline()
-		}
-	}
-	if rows.Err() != nil {
-		return fmt.Errorf("rows error: %w", rows.Err())
-	}
-
-	// Always refresh the ZSET TTL, even on incremental syncs that find 0 changed
-	// users. Without this, an incremental run during a quiet period (no new scores)
-	// would not touch the key and it would silently expire, blanking the leaderboard.
-	pipe.Expire(ctx, "leaderboard:global", 2*time.Hour)
-	// Single TTL refresh on the profiles hash — replaces N per-user EXPIRE calls.
-	pipe.Expire(ctx, profilesHashKey, 2*time.Hour)
-
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("sync pipeline: %w", err)
-	}
-	if count > 0 {
-		slog.Info("leaderboard: synced to Redis", "users_synced", count)
+	if err := cache.BumpLeaderboardVersion(ctx, s.rdb); err != nil {
+		slog.Warn("rank cache invalidation failed", "err", err)
 	}
 	return nil
 }

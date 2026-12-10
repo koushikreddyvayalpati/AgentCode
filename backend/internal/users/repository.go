@@ -12,8 +12,8 @@ import (
 )
 
 var (
-	ErrNotFound        = errors.New("user not found")
-	ErrInvalidTrack    = errors.New("invalid track")
+	ErrNotFound     = errors.New("user not found")
+	ErrInvalidTrack = errors.New("invalid track")
 )
 
 // ValidTracks is the closed set of values accepted for selected_track.
@@ -31,10 +31,11 @@ var ValidTracks = map[string]bool{
 
 // CalendarDay represents one day in the streak calendar heatmap.
 type CalendarDay struct {
-	Date           string `json:"date"`            // "2006-01-02"
-	ProblemsSolved int    `json:"problems_solved"`
-	ScoreEarned    int    `json:"score_earned"`
-	Level          int    `json:"level"`           // 0–4, GitHub-style intensity
+	Date                string `json:"date"` // "2006-01-02"
+	ProblemsSolved      int    `json:"problems_solved"`
+	ScoreEarned         int    `json:"score_earned"`
+	Level               int    `json:"level"` // Activity intensity from 0 to 4
+	InterviewsCompleted int    `json:"interviews_completed,omitempty"`
 }
 
 type Profile struct {
@@ -57,14 +58,14 @@ type Profile struct {
 // SubmissionSummary is a lightweight row returned by the submission history list.
 // It omits heavy fields (content, feedback) to keep list responses small.
 type SubmissionSummary struct {
-	ID             string  `json:"id"`
-	ProblemID      string  `json:"problem_id"`
-	ProblemTitle   string  `json:"problem_title"`
-	ProblemSlug    string  `json:"problem_slug"`
-	SubmissionType string  `json:"submission_type"`
-	Status         string  `json:"status"`
-	Score          *int    `json:"score"`          // nil when pending/evaluating/error
-	SubmittedAt    string  `json:"submitted_at"`
+	ID             string `json:"id"`
+	ProblemID      string `json:"problem_id"`
+	ProblemTitle   string `json:"problem_title"`
+	ProblemSlug    string `json:"problem_slug"`
+	SubmissionType string `json:"submission_type"`
+	Status         string `json:"status"`
+	Score          *int   `json:"score"` // nil when pending/evaluating/error
+	SubmittedAt    string `json:"submitted_at"`
 }
 
 // SubmissionHistory is the paginated response for GET /users/me/submissions.
@@ -81,6 +82,16 @@ type Repository struct {
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) GetProfileRevision(ctx context.Context, username string) (string, time.Time, error) {
+	var userID string
+	var updatedAt time.Time
+	err := r.db.QueryRow(ctx, `SELECT id, updated_at FROM users WHERE username = $1`, username).Scan(&userID, &updatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", time.Time{}, ErrNotFound
+	}
+	return userID, updatedAt, err
 }
 
 func (r *Repository) GetByUsername(ctx context.Context, username string) (*Profile, error) {
@@ -106,31 +117,52 @@ func (r *Repository) GetByUsername(ctx context.Context, username string) (*Profi
 	return &p, nil
 }
 
+func (r *Repository) GetInterviewUsage(ctx context.Context, userID string) (int, string, error) {
+	var tier string
+	var used int
+	err := r.db.QueryRow(ctx, `SELECT tier, (SELECT COUNT(*) FROM interview_sessions
+		WHERE user_id = users.id AND started_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+		FROM users WHERE id = $1`, userID).Scan(&tier, &used)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, "", ErrNotFound
+	}
+	return used, tier, err
+}
+
 // GetCalendar returns the last 365 days of activity for a user.
 //
-// Reads from the source `streaks` table directly (not the hourly-refreshed
-// materialised view) so a fresh submission shows on the calendar within
-// seconds, not within the next hour. The (user_id, streak_date) unique
-// constraint serves as a perfect covering index — query is O(log n) over
-// at most 365 rows per user.
-func (r *Repository) GetCalendar(ctx context.Context, userID string) ([]CalendarDay, error) {
+// Submission activity comes from streaks. Completed interviews are included
+// only for the authenticated owner's calendar.
+func (r *Repository) GetCalendar(ctx context.Context, userID string, includeInterviews bool) ([]CalendarDay, error) {
 	rows, err := r.db.Query(ctx, `
+		WITH today AS (SELECT (NOW() AT TIME ZONE 'UTC')::date AS day),
+		activity AS (
+			SELECT streak_date AS day, problems_solved, score_earned, 0 AS interviews_completed
+			FROM streaks, today
+			WHERE user_id = $1 AND streak_date BETWEEN today.day - 364 AND today.day
+			UNION ALL
+			SELECT (ended_at AT TIME ZONE 'UTC')::date, 0, 0, COUNT(*)::int
+			FROM interview_sessions, today
+			WHERE $2::boolean AND user_id = $1 AND completed
+			  AND ended_at >= ((today.day - 364)::timestamp AT TIME ZONE 'UTC')
+			  AND ended_at < ((today.day + 1)::timestamp AT TIME ZONE 'UTC')
+			GROUP BY (ended_at AT TIME ZONE 'UTC')::date
+		), totals AS (
+			SELECT day, SUM(problems_solved) AS submissions, SUM(score_earned) AS score,
+			       SUM(interviews_completed) AS interviews
+			FROM activity GROUP BY day
+		)
 		SELECT
-			streak_date::text,
-			problems_solved,
-			score_earned,
+			to_char(day, 'YYYY-MM-DD'), submissions, score, interviews,
 			CASE
-				WHEN problems_solved = 0 THEN 0
-				WHEN problems_solved = 1 THEN 1
-				WHEN problems_solved <= 3 THEN 2
-				WHEN problems_solved <= 5 THEN 3
+				WHEN submissions + interviews = 0 THEN 0
+				WHEN submissions + interviews = 1 THEN 1
+				WHEN submissions + interviews <= 3 THEN 2
+				WHEN submissions + interviews <= 5 THEN 3
 				ELSE 4
 			END AS level
-		FROM streaks
-		WHERE user_id = $1
-		  AND streak_date >= CURRENT_DATE - INTERVAL '365 days'
-		ORDER BY streak_date ASC
-	`, userID)
+		FROM totals ORDER BY day
+	`, userID, includeInterviews)
 	if err != nil {
 		return nil, fmt.Errorf("get calendar: %w", err)
 	}
@@ -139,7 +171,7 @@ func (r *Repository) GetCalendar(ctx context.Context, userID string) ([]Calendar
 	var days []CalendarDay
 	for rows.Next() {
 		var d CalendarDay
-		if err := rows.Scan(&d.Date, &d.ProblemsSolved, &d.ScoreEarned, &d.Level); err != nil {
+		if err := rows.Scan(&d.Date, &d.ProblemsSolved, &d.ScoreEarned, &d.InterviewsCompleted, &d.Level); err != nil {
 			return nil, fmt.Errorf("scan calendar: %w", err)
 		}
 		days = append(days, d)
@@ -184,6 +216,12 @@ func (r *Repository) ListSubmissions(ctx context.Context, userID, statusFilter s
 		limit = 20
 	}
 
+	tx, err := r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
 	// Count query — reuses the same filter so pagination totals are accurate.
 	countArgs := []any{userID}
 	countWhere := "s.user_id = $1"
@@ -193,7 +231,7 @@ func (r *Repository) ListSubmissions(ctx context.Context, userID, statusFilter s
 	}
 
 	var total int
-	if err := r.db.QueryRow(ctx,
+	if err := tx.QueryRow(ctx,
 		`SELECT COUNT(*) FROM submissions s WHERE `+countWhere, countArgs...,
 	).Scan(&total); err != nil {
 		return nil, fmt.Errorf("count submissions: %w", err)
@@ -210,14 +248,14 @@ func (r *Repository) ListSubmissions(ctx context.Context, userID, statusFilter s
 	offsetPlaceholder := fmt.Sprintf("$%d", len(listArgs)+2)
 	listArgs = append(listArgs, limit, offset)
 
-	rows, err := r.db.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		SELECT s.id, s.problem_id, p.title, p.slug,
 		       s.submission_type, s.status, s.score,
 		       s.submitted_at
 		FROM submissions s
 		JOIN problems p ON p.id = s.problem_id
 		WHERE `+listWhere+`
-		ORDER BY s.submitted_at DESC
+		ORDER BY s.submitted_at DESC, s.id DESC
 		LIMIT `+limitPlaceholder+` OFFSET `+offsetPlaceholder,
 		listArgs...,
 	)
@@ -243,6 +281,10 @@ func (r *Repository) ListSubmissions(ctx context.Context, userID, statusFilter s
 		return nil, fmt.Errorf("rows error: %w", rows.Err())
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
 	return &SubmissionHistory{
 		Submissions: subs,
 		Total:       total,
@@ -260,7 +302,9 @@ func (r *Repository) ExportSubmissions(ctx context.Context, userID string) ([]ma
 		SELECT id, problem_id, content, status, score, feedback, rubric_scores,
 		       tokens_used, created_at, evaluated_at
 		FROM submissions WHERE user_id = $1 ORDER BY created_at`, userID)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 	return collectMaps(rows), nil
 }
@@ -271,7 +315,9 @@ func (r *Repository) ExportInterviews(ctx context.Context, userID string) ([]map
 		SELECT id, problem_id, mode, transcript, verdict, score, dimension_scores,
 		       verdict_reason, started_at, completed_at, time_used_secs
 		FROM interview_sessions WHERE user_id = $1 ORDER BY started_at`, userID)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 	return collectMaps(rows), nil
 }
@@ -282,7 +328,9 @@ func (r *Repository) ExportSandboxRuns(ctx context.Context, userID string) ([]ma
 		SELECT id, problem_id, code, language, runtime, output, error,
 		       exit_code, duration_ms, ran_at
 		FROM sandbox_runs WHERE user_id = $1 ORDER BY ran_at`, userID)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 	return collectMaps(rows), nil
 }
@@ -295,7 +343,9 @@ func collectMaps(rows pgx.Rows) []map[string]any {
 	fields := rows.FieldDescriptions()
 	for rows.Next() {
 		vals, err := rows.Values()
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		row := make(map[string]any, len(fields))
 		for i, f := range fields {
 			row[string(f.Name)] = vals[i]

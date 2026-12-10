@@ -26,7 +26,7 @@ const nextConfig = {
   // Production-safety headers — applied to every response. Cloudflare in
   // front of Vercel will inherit these. Numbers are SaaS-conservative:
   //   HSTS 6 months (Vercel/Fly auto-redirect HTTP→HTTPS so this is safe)
-  //   X-Content-Type-Options + frame-ancestors block clickjacking + sniff attacks
+  //   X-Content-Type-Options + frame-ancestors block sniffing and framing
   //   referrer policy = strict-origin-when-cross-origin matches Chrome default
   // Skip for /_next/* assets — they're already cached and headers add bytes.
   async headers() {
@@ -37,6 +37,7 @@ const nextConfig = {
           { key: 'Strict-Transport-Security', value: 'max-age=15552000; includeSubDomains' },
           { key: 'X-Content-Type-Options',    value: 'nosniff' },
           { key: 'X-Frame-Options',           value: 'DENY' },
+          { key: 'Content-Security-Policy',   value: "frame-ancestors 'none'; base-uri 'self'; object-src 'none'" },
           { key: 'Referrer-Policy',           value: 'strict-origin-when-cross-origin' },
           // camera=(self): the interview self-view tile uses getUserMedia for
           //   local presence (UserCameraTile). Stream is local-only; see the

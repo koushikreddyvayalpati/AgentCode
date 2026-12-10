@@ -7,11 +7,14 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/agentcode/backend/internal/auth"
 	"github.com/agentcode/backend/pkg/claude"
 	"github.com/agentcode/backend/pkg/respond"
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Handler struct {
@@ -39,19 +42,31 @@ func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
 		respond.Error(w, http.StatusBadRequest, "problem_id is required")
 		return
 	}
+	var problemID pgtype.UUID
+	if err := problemID.Scan(req.ProblemID); err != nil {
+		respond.Error(w, http.StatusBadRequest, "problem_id must be a UUID")
+		return
+	}
 	if req.Mode == "" {
 		req.Mode = "practice"
 	}
+	switch req.Mode {
+	case "practice", "timed", "mock":
+	default:
+		respond.Error(w, http.StatusBadRequest, "invalid interview mode")
+		return
+	}
 
-	sess, err := h.svc.Start(r.Context(), claims.UserID, req.ProblemID, req.Mode, claims.Tier)
+	sess, created, err := h.svc.Start(r.Context(), claims.UserID, req.ProblemID, req.Mode)
 	if err != nil {
+		var limit *InterviewQuotaExceeded
 		switch {
 		case errors.Is(err, ErrBadProblem):
 			respond.Error(w, http.StatusNotFound, "problem not found")
-		case errors.Is(err, ErrInterviewQuotaExceeded):
-			// 402 Payment Required — frontend treats this as the upgrade prompt
-			// path, same as Pro-only tier gating.
+		case errors.Is(err, ErrProblemRequiresPro):
 			respond.Error(w, http.StatusPaymentRequired, err.Error())
+		case errors.As(err, &limit):
+			respond.Error(w, http.StatusPaymentRequired, limit.Error())
 		default:
 			slog.Error("start interview failed", "err", err, "user_id", claims.UserID)
 			respond.Error(w, http.StatusInternalServerError, "internal error")
@@ -59,31 +74,46 @@ func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respond.JSON(w, http.StatusCreated, sess)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	respond.JSON(w, status, sess)
 }
 
 type respondRequest struct {
-	Message     string `json:"message"`
-	Phase       string `json:"phase"`        // clarification|answering|deep_dive|wrap_up
-	ElapsedSecs int    `json:"elapsed_secs"` // total session seconds elapsed (frontend clock)
-	// IsNudge — set by the frontend's "Stuck — nudge me" button in practice
-	// mode. Recorded on the transcript turn so the verdict generator can
-	// apply a calibrated score adjustment.
-	IsNudge bool `json:"is_nudge,omitempty"`
+	Message string `json:"message"`
+	TurnID  string `json:"turn_id"`
+	IsNudge bool   `json:"is_nudge"`
 }
 
 func (h *Handler) Respond(w http.ResponseWriter, r *http.Request) {
 	claims := auth.ClaimsFromCtx(r.Context())
 	id := chi.URLParam(r, "id")
+	var sessionID pgtype.UUID
+	if err := sessionID.Scan(id); err != nil {
+		respond.Error(w, http.StatusNotFound, "session not found")
+		return
+	}
 
 	var req respondRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respond.Error(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	req.Message = strings.TrimSpace(req.Message)
 	if req.Message == "" {
 		respond.Error(w, http.StatusBadRequest, "message is required")
 		return
+	}
+
+	if req.TurnID != "" {
+		var turnID pgtype.UUID
+		if err := turnID.Scan(req.TurnID); err != nil || len(req.TurnID) != 36 {
+			respond.Error(w, http.StatusBadRequest, "turn_id must be a UUID")
+			return
+		}
+		req.TurnID = strings.ToLower(req.TurnID)
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -93,31 +123,45 @@ func (h *Handler) Respond(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("Cache-Control", "private, no-store, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	// Send initial comment to open the stream immediately, before we block
-	// waiting for the first Claude chunk.
-	fmt.Fprintf(w, ": connected\n\n")
-	flusher.Flush()
-
-	err := h.svc.Respond(
-		r.Context(), id, claims.UserID, req.Message, req.Phase, req.ElapsedSecs, req.IsNudge,
-		func(chunk string) {
-			fmt.Fprintf(w, "data: %s\n\n", chunk)
+	var writeMu sync.Mutex
+	writeFrame := func(format string, args ...any) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if r.Context().Err() == nil {
+			fmt.Fprintf(w, format, args...)
 			flusher.Flush()
-		},
-		func(pc PhaseChange) {
-			// Tool-driven phase transition. Frontend listens for this event
-			// type and updates its timer state without waiting for the next
-			// turn / page reload.
-			payload, _ := json.Marshal(map[string]string{"to": pc.To, "reason": pc.Reason})
-			slog.Info("interview SSE phase_change emitted", "to", pc.To, "reason", pc.Reason)
-			fmt.Fprintf(w, "event: phase_change\ndata: %s\n\n", payload)
-			flusher.Flush()
-		},
-	)
+		}
+	}
+	writeFrame(": connected\n\n")
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				writeFrame(": ping\n\n")
+			case <-r.Context().Done():
+				return
+			case <-stop:
+				return
+			}
+		}
+	}()
+	err := func() error {
+		defer func() {
+			close(stop)
+			<-stopped
+		}()
+		return h.svc.Respond(r.Context(), id, claims.UserID, req.Message, req.TurnID, req.IsNudge, func(chunk string) {
+			payload, _ := json.Marshal(chunk)
+			writeFrame("event: delta\ndata: %s\n\n", payload)
+		})
+	}()
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrNotFound) || errors.Is(err, ErrForbidden):
@@ -125,6 +169,10 @@ func (h *Handler) Respond(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrCompleted):
 			// Already committed SSE headers — can't send 409, use SSE error event.
 			fmt.Fprintf(w, "event: error\ndata: interview already completed\n\n")
+		case errors.Is(err, ErrSessionExpired):
+			fmt.Fprintf(w, "event: error\ndata: interview time is up. End the interview to get your verdict.\n\n")
+		case errors.Is(err, ErrTurnMismatch):
+			fmt.Fprintf(w, "event: error\ndata: message ID was already used for another turn\n\n")
 		case errors.Is(err, ErrSessionBusy):
 			fmt.Fprintf(w, "event: error\ndata: session busy — wait for current response to complete\n\n")
 		case errors.Is(err, claude.ErrMonthlyTokenCapExceeded):
@@ -146,6 +194,11 @@ func (h *Handler) Respond(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) End(w http.ResponseWriter, r *http.Request) {
 	claims := auth.ClaimsFromCtx(r.Context())
 	id := chi.URLParam(r, "id")
+	var sessionID pgtype.UUID
+	if err := sessionID.Scan(id); err != nil {
+		respond.Error(w, http.StatusNotFound, "session not found")
+		return
+	}
 
 	sess, err := h.svc.End(r.Context(), id, claims.UserID)
 	if err != nil {
@@ -155,6 +208,10 @@ func (h *Handler) End(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, ErrForbidden) {
 			respond.Error(w, http.StatusForbidden, "access denied")
+			return
+		}
+		if errors.Is(err, ErrSessionBusy) {
+			respond.Error(w, http.StatusConflict, "Another interview operation is in progress. Please wait and try again.")
 			return
 		}
 		slog.Error("end interview failed", "err", err, "session_id", id)
@@ -170,14 +227,20 @@ func (h *Handler) End(w http.ResponseWriter, r *http.Request) {
 // readable Q&A format suitable for sharing / saving). Owner-only.
 //
 // Query params:
-//   format=md   (default) — Markdown
-//   format=json           — full JSON with verdict + dimension scores
+//
+//	format=md   (default) — Markdown
+//	format=json           — full JSON with verdict + dimension scores
 //
 // Sets Content-Disposition: attachment so browsers trigger a download dialog
 // rather than rendering the response inline.
 func (h *Handler) Transcript(w http.ResponseWriter, r *http.Request) {
 	claims := auth.ClaimsFromCtx(r.Context())
 	id := chi.URLParam(r, "id")
+	var sessionID pgtype.UUID
+	if err := sessionID.Scan(id); err != nil {
+		respond.Error(w, http.StatusNotFound, "session not found")
+		return
+	}
 
 	format := r.URL.Query().Get("format")
 	if format == "" {
@@ -253,9 +316,45 @@ func safeSlug(s string) string {
 	return out
 }
 
+func (h *Handler) ResumeSummary(w http.ResponseWriter, r *http.Request) {
+	claims := auth.ClaimsFromCtx(r.Context())
+	summary, err := h.svc.ResumeSummary(r.Context(), claims.UserID)
+	if err != nil {
+		slog.Error("get interview summary failed", "err", err)
+		respond.Error(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	respond.JSON(w, http.StatusOK, summary)
+}
+
+func (h *Handler) Latest(w http.ResponseWriter, r *http.Request) {
+	slug := r.URL.Query().Get("slug")
+	if len(slug) > 150 {
+		respond.Error(w, http.StatusBadRequest, "a valid problem slug is required")
+		return
+	}
+	claims := auth.ClaimsFromCtx(r.Context())
+	sess, err := h.svc.GetLatest(r.Context(), claims.UserID, slug)
+	if errors.Is(err, ErrNotFound) || (err == nil && sess.Completed) {
+		respond.JSON(w, http.StatusOK, nil)
+		return
+	}
+	if err != nil {
+		slog.Error("find latest interview failed", "err", err)
+		respond.Error(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	respond.JSON(w, http.StatusOK, sess)
+}
+
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	claims := auth.ClaimsFromCtx(r.Context())
 	id := chi.URLParam(r, "id")
+	var sessionID pgtype.UUID
+	if err := sessionID.Scan(id); err != nil {
+		respond.Error(w, http.StatusNotFound, "session not found")
+		return
+	}
 
 	sess, err := h.svc.GetSession(r.Context(), id, claims.UserID)
 	if err != nil {
@@ -307,6 +406,25 @@ func renderTranscriptMarkdown(e *TranscriptExport) string {
 			b.WriteString("**Reasoning:**\n\n")
 			b.WriteString(e.Verdict.Reason)
 			b.WriteString("\n\n")
+		}
+		var feedback claude.VerdictFeedback
+		if len(e.Verdict.Feedback) > 0 && json.Unmarshal(e.Verdict.Feedback, &feedback) == nil {
+			for _, section := range []struct {
+				title string
+				items []string
+			}{{"Strengths", feedback.Strengths}, {"Improvements", feedback.Improvements}} {
+				if len(section.items) == 0 {
+					continue
+				}
+				fmt.Fprintf(&b, "**%s**\n\n", section.title)
+				for _, item := range section.items {
+					fmt.Fprintf(&b, "- %s\n", item)
+				}
+				b.WriteString("\n")
+			}
+			if feedback.NextStep != "" {
+				fmt.Fprintf(&b, "**Next practice step**\n\n%s\n\n", feedback.NextStep)
+			}
 		}
 	}
 

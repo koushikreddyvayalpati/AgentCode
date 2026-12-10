@@ -179,7 +179,9 @@ func (s *Service) ProcessEvalJob(ctx context.Context, job EvalJob) error {
 
 	prob, err := s.getProblemCached(ctx, job.ProblemID)
 	if err != nil {
-		_ = s.repo.UpdateError(ctx, job.SubmissionID, "problem_not_found")
+		if err := s.repo.UpdateError(ctx, job.SubmissionID, "problem_not_found"); err == nil {
+			s.invalidateHistory(ctx, job.UserID)
+		}
 		return fmt.Errorf("get problem for eval: %w", err)
 	}
 
@@ -200,7 +202,9 @@ func (s *Service) ProcessEvalJob(ctx context.Context, job EvalJob) error {
 		} else if errors.Is(err, claude.ErrTimeout) {
 			errCode = "claude_timeout"
 		}
-		_ = s.repo.UpdateError(ctx, job.SubmissionID, errCode)
+		if err := s.repo.UpdateError(ctx, job.SubmissionID, errCode); err == nil {
+			s.invalidateHistory(ctx, job.UserID)
+		}
 		return fmt.Errorf("evaluate: %w", err)
 	}
 
@@ -234,10 +238,7 @@ func (s *Service) ProcessEvalJob(ctx context.Context, job EvalJob) error {
 		return fmt.Errorf("update result: %w", err)
 	}
 
-	// Publish result for SSE subscribers
-	if err := s.rdb.Publish(ctx, "submission:"+job.SubmissionID, "done").Err(); err != nil {
-		slog.Warn("failed to publish submission result", "id", job.SubmissionID, "err", err)
-	}
+	s.invalidateHistory(ctx, job.UserID)
 
 	// Invalidate cached leaderboard pages so the next /api/v1/leaderboard
 	// read returns the user's fresh total_score immediately. global_rank
@@ -257,6 +258,11 @@ func (s *Service) ProcessEvalJob(ctx context.Context, job EvalJob) error {
 		slog.Warn("user stats cache invalidation failed", "user_id", job.UserID, "err", err)
 	}
 
+	// Publish result for SSE subscribers
+	if err := s.rdb.Publish(ctx, "submission:"+job.SubmissionID, "done").Err(); err != nil {
+		slog.Warn("failed to publish submission result", "id", job.SubmissionID, "err", err)
+	}
+
 	slog.Info("evaluation complete",
 		"submission_id", job.SubmissionID,
 		"score", result.Score,
@@ -266,4 +272,10 @@ func (s *Service) ProcessEvalJob(ctx context.Context, job EvalJob) error {
 	)
 
 	return nil
+}
+
+func (s *Service) invalidateHistory(ctx context.Context, userID string) {
+	if err := cache.BumpUserSubmissionsVersion(ctx, s.rdb, userID); err != nil {
+		slog.Warn("submission history cache invalidation failed", "user_id", userID, "err", err)
+	}
 }

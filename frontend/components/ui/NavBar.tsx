@@ -5,7 +5,7 @@ import Image from 'next/image'
 import { memo, useCallback, useEffect, useState } from 'react'
 import { useSession, signOut } from 'next-auth/react'
 import { usePathname } from 'next/navigation'
-import { users } from '@/lib/api'
+import { PRACTICE_UPDATED_EVENT, users } from '@/lib/api'
 import ThemeToggle from '@/components/ui/ThemeToggle'
 
 const NAV_LINKS = [
@@ -39,28 +39,44 @@ export default function NavBar() {
   const username = session?.user?.username || session?.user?.name || ''
   const token = session?.accessToken
 
-  // Streak — fetched on session, cached in sessionStorage so route changes don't refetch.
   const [streak, setStreak] = useState<number | null>(null)
 
   useEffect(() => {
-    if (!token || !username) { setStreak(null); return }
+    setStreak(null)
+    if (!token || !username) return
 
-    const cacheKey = `streak:${username}`
-    const cached = typeof window !== 'undefined' ? sessionStorage.getItem(cacheKey) : null
-    if (cached !== null) { setStreak(Number(cached)); return }
-
-    let cancelled = false
-    users.me(token)
-      .then(profile => {
-        if (cancelled) return
-        setStreak(profile.streak_days)
-        sessionStorage.setItem(cacheKey, String(profile.streak_days))
-      })
-      .catch(() => { /* silent — streak is nice-to-have, not critical */ })
-    return () => { cancelled = true }
+    let controller: AbortController | undefined
+    function refresh() {
+      controller?.abort()
+      const request = new AbortController()
+      controller = request
+      users.me(token!, request.signal)
+        .then(profile => { if (!request.signal.aborted) setStreak(profile.streak_days) })
+        .catch(() => { /* the rest of navigation remains available */ })
+    }
+    refresh()
+    window.addEventListener(PRACTICE_UPDATED_EVENT, refresh)
+    window.addEventListener('focus', refresh)
+    return () => {
+      controller?.abort()
+      window.removeEventListener(PRACTICE_UPDATED_EVENT, refresh)
+      window.removeEventListener('focus', refresh)
+    }
   }, [token, username])
 
-  const handleSignOut = useCallback(() => signOut({ callbackUrl: '/' }), [])
+  const accountID = session?.user?.id
+  const handleSignOut = useCallback(() => {
+    if (accountID) {
+      try {
+        const prefix = `agentcode:interview-draft:${accountID}:`
+        for (let index = sessionStorage.length - 1; index >= 0; index--) {
+          const key = sessionStorage.key(index)
+          if (key?.startsWith(prefix)) sessionStorage.removeItem(key)
+        }
+      } catch { /* storage is optional */ }
+    }
+    return signOut({ callbackUrl: '/' })
+  }, [accountID])
 
   return (
     <nav
@@ -105,6 +121,7 @@ export default function NavBar() {
             )}
             <Link
               href={`/profile/${username}`}
+              prefetch={false}
               className="flex items-center gap-2 text-sm text-[var(--text-2)] hover:text-[var(--black)] transition-colors px-2 py-1 rounded-md hover:bg-[var(--surface-1)]"
             >
               {session.user.image && (

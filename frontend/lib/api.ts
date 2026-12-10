@@ -1,5 +1,11 @@
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080'
 
+export class APIError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
 interface FetchOptions extends RequestInit {
   token?: string
   /** Next.js App Router cache (server Components only — stripped client-side). */
@@ -127,7 +133,7 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
       }
 
       const error = await res.json().catch(() => ({ error: 'Request failed' }))
-      throw new Error(error.error || `HTTP ${res.status}`)
+      throw new APIError(error.error || `HTTP ${res.status}`, res.status)
     } catch (err) {
       // AbortError bubbles up immediately — never retry a user-cancelled request.
       if ((err as Error)?.name === 'AbortError') throw err
@@ -160,10 +166,12 @@ export const auth = {
 
 // Problems
 export const problems = {
-  list: (params: ProblemListParams, token?: string) => {
+  list: (params: ProblemListParams, token?: string, signal?: AbortSignal) => {
     const q = new URLSearchParams()
     if (params.difficulty) q.set('difficulty', params.difficulty)
     if (params.category) q.set('category', params.category)
+    if (params.type) q.set('type', params.type)
+    if (params.access) q.set('access', params.access)
     if (params.company) q.set('company', params.company)
     if (params.search) q.set('search', params.search)
     if (params.limit) q.set('limit', String(params.limit))
@@ -172,6 +180,7 @@ export const problems = {
       `/api/v1/problems?${q.toString()}`,
       {
         token,
+        signal,
         // No Next.js fetch cache — the backend already has 2-layer caching
         // (in-process + Redis) so layering Next's cache on top causes:
         //   1. Stale search results when filters change rapidly
@@ -182,9 +191,9 @@ export const problems = {
       }
     )
   },
-  get: (slug: string, token?: string) =>
-    apiFetch<Problem>(`/api/v1/problems/${slug}`, {
-      token,
+  get: (slug: string, token?: string, signal?: AbortSignal) =>
+    apiFetch<Problem>(`/api/v1/problems/${encodeURIComponent(slug)}`, {
+      token, signal,
       // Tier-aware when authenticated; safe to cache anonymous reads.
       ...(token ? {} : { next: { revalidate: 60 } }),
     }),
@@ -203,20 +212,23 @@ export const submissions = {
     apiFetch<Submission>(`/api/v1/submissions/${id}`, { token }),
 }
 
+export const PRACTICE_UPDATED_EVENT = 'agentcode:practice-updated'
+
 // Users
 export const users = {
-  me: (token: string) => apiFetch<UserProfile>('/api/v1/users/me', { token }),
+  me: (token: string, signal?: AbortSignal) =>
+    apiFetch<UserProfile>('/api/v1/users/me', { token, signal, cache: 'no-store' }),
   getByUsername: (username: string, token?: string) =>
     apiFetch<UserProfile>(`/api/v1/users/${username}`, {
       token,
-      ...(token ? {} : { next: { revalidate: 30 } }),
+      cache: 'no-store',
     }),
   myCalendar: (token: string) =>
-    apiFetch<CalendarResponse>('/api/v1/users/me/calendar', { token }),
+    apiFetch<CalendarResponse>('/api/v1/users/me/calendar', { token, cache: 'no-store' }),
 
   /** Current usage vs. tier-aware caps (interviews/month, submissions/day+month). */
-  myUsage: (token: string) =>
-    apiFetch<UsageSnapshot>('/api/v1/users/me/usage', { token, cache: 'no-store' }),
+  myUsage: (token: string, signal?: AbortSignal) =>
+    apiFetch<UsageSnapshot>('/api/v1/users/me/usage', { token, signal, cache: 'no-store' }),
   calendarByUsername: (username: string, token?: string) =>
     apiFetch<CalendarResponse>(`/api/v1/users/${username}/calendar`, {
       token,
@@ -301,8 +313,8 @@ export const leaderboard = {
     ),
   daily: (token: string) =>
     apiFetch<{ daily_leaderboard: DailyEntry[]; count: number }>('/api/v1/leaderboard/daily', { token }),
-  nearby: (token: string) =>
-    apiFetch<NearbyRank>('/api/v1/leaderboard/me', { token }),
+  nearby: (token: string, signal?: AbortSignal) =>
+    apiFetch<NearbyRank>('/api/v1/leaderboard/me', { token, signal, cache: 'no-store' }),
   dailyChallenge: (token: string) =>
     apiFetch<DailyChallenge>('/api/v1/daily', { token }),
 }
@@ -319,9 +331,16 @@ export const sandbox = {
 
 // Interviews
 export const interviews = {
+  resumeSummary: (token: string, signal?: AbortSignal) =>
+    apiFetch<InterviewResumeSummary | null>('/api/v1/interviews/resume', { token, signal, cache: 'no-store' }),
+  active: (slug: string, token: string, signal?: AbortSignal) =>
+    apiFetch<InterviewSession | null>(`/api/v1/interviews/active?slug=${encodeURIComponent(slug)}`, {
+      token, signal, cache: 'no-store',
+    }),
   start: (data: { problem_id: string; mode: string }, token: string) =>
     apiFetch<InterviewSession>('/api/v1/interviews/start', {
       method: 'POST',
+      headers: { 'X-Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify(data),
       token,
     }),
@@ -330,8 +349,8 @@ export const interviews = {
       method: 'POST',
       token,
     }),
-  get: (id: string, token: string) =>
-    apiFetch<InterviewSession>(`/api/v1/interviews/${id}`, { token }),
+  get: (id: string, token: string, signal?: AbortSignal) =>
+    apiFetch<InterviewSession>(`/api/v1/interviews/${encodeURIComponent(id)}`, { token, signal, cache: 'no-store' }),
 }
 
 // Billing
@@ -419,6 +438,8 @@ export interface SkillEntry {
 export interface ProblemListParams {
   difficulty?: string
   category?: string
+  type?: string
+  access?: 'free'
   company?: string
   search?: string
   limit?: number
@@ -538,7 +559,21 @@ export interface InterviewSession {
   verdict?: 'strong_hire' | 'hire' | 'borderline' | 'no_hire'
   verdict_reason?: string
   dimension_scores?: Record<string, number>
+  feedback?: {
+    strengths?: string[]
+    improvements?: string[]
+    next_step?: string
+  }
   completed: boolean
+  problem_slug?: string
+  problem?: {
+    slug: string
+    title: string
+    difficulty: string
+    category: string
+    type: string
+  }
+  processing?: boolean
   started_at: string
   ended_at?: string
   current_phase: 'clarification' | 'answering' | 'deep_dive' | 'wrap_up'
@@ -548,16 +583,27 @@ export interface InterviewSession {
   phase_entered_at?: string
 }
 
+export interface InterviewResumeSummary {
+  id: string
+  problem_slug: string
+  problem_title: string
+  started_at: string
+  time_limit_secs: number
+}
+
 export interface TranscriptEntry {
   role: 'interviewer' | 'user'
   content: string
   ts: string
+  turn_id?: string
+  is_nudge?: boolean
 }
 
 export interface CalendarDay {
   date: string            // "2006-01-02"
   problems_solved: number
   score_earned: number
+  interviews_completed?: number
   level: number           // 0–4 GitHub-style intensity
 }
 

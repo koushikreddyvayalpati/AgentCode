@@ -160,19 +160,6 @@ export async function fetchSSE(
   // line and its paired `data:` line can survive chunk boundaries.
   let pendingEvent: string | null = null
 
-  // Track whether we ever received a `done` event OR an error event from
-  // the server. If the stream closes without either, we treat it as a
-  // mid-stream drop (network blip, server restart, proxy timeout) and
-  // raise a distinct error so the UI can show "connection lost" instead
-  // of silently committing whatever partial content arrived.
-  //
-  // NOTE: We intentionally do NOT auto-reconnect. The interview backend
-  // has already committed the user message and may have streamed partial
-  // output — resending would double-bill Claude and duplicate the turn.
-  // Graceful degradation = surface the drop and let the user retry.
-  let receivedTerminator = false
-  let chunkCount = 0
-
   try {
     armIdleWatchdog()
     while (true) {
@@ -187,29 +174,20 @@ export async function fetchSSE(
 
       for (const line of lines) {
         if (line.startsWith('event: ')) {
-          const name = line.slice(7).trim()
-          if (name === 'done') {
-            receivedTerminator = true
-            onDone?.()
-            return
-          }
-          // `error` is also a terminator — server won't send more after it.
-          if (name === 'error') receivedTerminator = true
-          pendingEvent = name
+          pendingEvent = line.slice(7).trim()
           continue
         }
         if (line.startsWith('data: ')) {
           const data = line.slice(6)
-          if (data === 'done' || data === '[DONE]') {
-            receivedTerminator = true
+          if (pendingEvent === 'done' || (!pendingEvent && (data === 'done' || data === '[DONE]'))) {
             onDone?.()
             return
           }
           if (pendingEvent) {
             onEvent?.(pendingEvent, data)
+            if (pendingEvent === 'error') return
             pendingEvent = null
           } else {
-            chunkCount++
             onChunk(data)
           }
         }
@@ -220,13 +198,9 @@ export async function fetchSSE(
     if (idleDropped) {
       throw new SSEDropError('Connection lost — no data received. Please retry.')
     }
-    // Stream closed cleanly without a terminator — treat as a drop if we
-    // were mid-response. Empty stream (no chunks AT ALL) might just be a
-    // successful POST with no body to return; let those finish as onDone.
-    if (!receivedTerminator && chunkCount > 0) {
-      throw new SSEDropError('Connection lost mid-response — please retry.')
-    }
-    onDone?.()
+    // A clean TCP close can also be a restart after headers or a heartbeat.
+    // Only the explicit terminator signals a successful operation.
+    throw new SSEDropError('Connection lost before the response finished.')
   } finally {
     clearTimeout(idleTimer)
     reader.cancel().catch(() => {})

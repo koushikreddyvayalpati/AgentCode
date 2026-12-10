@@ -4,7 +4,7 @@ import { useReducer, useState, useCallback, useDeferredValue, useMemo, useRef, u
 import { useSession } from 'next-auth/react'
 import Link from 'next/link'
 import type { Problem, Submission } from '@/lib/api'
-import { submissions, sandbox } from '@/lib/api'
+import { PRACTICE_UPDATED_EVENT, submissions, sandbox } from '@/lib/api'
 import { fetchSSE, pollSubmission } from '@/lib/sse'
 import { getQualitySignal } from '@/lib/problemAnswerMetrics'
 import ScoreCard from '@/components/feedback/ScoreCard'
@@ -389,6 +389,7 @@ export default function ProblemDetail({ problem }: Props) {
       drainStream()
       inFlightIdRef.current = null
       setEvalPhase('done')
+      window.dispatchEvent(new Event(PRACTICE_UPDATED_EVENT))
       // Freeze the timer when eval completes
       if (timerIntervalRef.current) {
         clearInterval(timerIntervalRef.current)

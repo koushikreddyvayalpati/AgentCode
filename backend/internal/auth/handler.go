@@ -175,8 +175,11 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	setRefreshCookie(w, pair.RefreshToken)
+	w.Header().Set("Cache-Control", "private, no-store")
 	respond.JSON(w, http.StatusOK, map[string]string{
 		"access_token": pair.AccessToken,
+		"tier":         pair.User.Tier,
+		"username":     pair.User.Username,
 	})
 }
 

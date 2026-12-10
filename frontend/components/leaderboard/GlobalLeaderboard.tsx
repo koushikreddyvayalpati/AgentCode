@@ -24,12 +24,11 @@ const COLS = '3rem 1fr 6rem 4.5rem 5rem'
 
 const LeaderboardRow = memo(function LeaderboardRow({
   entry,
-  index,
 }: {
   entry: LeaderboardEntry
-  index: number
 }) {
-  const isTop3 = index < 3
+  const index = entry.rank - 1
+  const isTop3 = index >= 0 && index < 3
 
   return (
     <div
@@ -41,7 +40,7 @@ const LeaderboardRow = memo(function LeaderboardRow({
     >
       {/* Rank */}
       <span className={`text-sm tabular-nums ${TOP3_RANK_CLASS[index] ?? 'text-[var(--text-3)]'}`}>
-        #{entry.rank}
+        #{entry.rank.toLocaleString()}
       </span>
 
       {/* User */}
@@ -172,13 +171,13 @@ export default function GlobalLeaderboard() {
         <div className="py-16 px-6 text-center">
           <p className="text-sm font-medium text-[var(--text-2)] mb-1">No rankings yet</p>
           <p className="text-xs text-[var(--text-3)]">
-            Solve a problem and you'll appear here.
+            Your first graded submission qualifies you for the next rank refresh.
           </p>
         </div>
       ) : (
         <div className="divide-y divide-[var(--border)]">
-          {entries.map((entry, i) => (
-            <LeaderboardRow key={entry.username} entry={entry} index={i} />
+          {entries.map(entry => (
+            <LeaderboardRow key={entry.username} entry={entry} />
           ))}
         </div>
       )}

@@ -15,6 +15,7 @@ const FEATURES = {
     '5 text submissions / day',
     '3 sandbox runs / day (browser Pyodide)',
     'Score + Claude feedback',
+    '2 text-based mock interviews per month',
     '1 hint per problem',
     'Global leaderboard access',
   ],
@@ -22,7 +23,7 @@ const FEATURES = {
     'All 30+ problems (easy → hard)',
     'Unlimited submissions',
     '30 E2B sandbox runs / day (real Python)',
-    'Interview simulation mode',
+    '20 mock interviews per month with voice',
     'All hints + model answers',
     'Skill radar (10 topics)',
     'Nearby rank view',
@@ -50,7 +51,7 @@ export default async function PricingPage() {
             Simple pricing
           </h1>
           <p className="text-[var(--text-3)] text-sm leading-relaxed max-w-md mx-auto">
-            Free to start. Upgrade when you want real interview simulations, unlimited practice, and the full problem ladder.
+            Start with two free mock interviews per month. Upgrade for more interviews, voice, and the full problem ladder.
           </p>
         </div>
 

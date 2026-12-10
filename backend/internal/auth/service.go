@@ -318,7 +318,7 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (*TokenPair, err
 
 	var u User
 	err = s.db.QueryRow(ctx, `
-		SELECT id, username, avatar_url, tier FROM users WHERE id = $1
+		SELECT id, username, COALESCE(avatar_url, ''), tier FROM users WHERE id = $1
 	`, userID).Scan(&u.ID, &u.Username, &u.AvatarURL, &u.Tier)
 	if err != nil {
 		// The token was valid (we just deleted it) but the user row is gone.

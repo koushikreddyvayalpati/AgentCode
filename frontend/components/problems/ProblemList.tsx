@@ -38,6 +38,8 @@ const DiffDot = memo(function DiffDot({ d }: { d: string }) {
   return (
     <span
       className="inline-block w-2 h-2 rounded-full flex-shrink-0"
+      role="img"
+      aria-label={`${d} difficulty`}
       style={{ background: DIFF_COLOR[d] ?? 'var(--text-3)' }}
     />
   )
@@ -49,14 +51,15 @@ const ScoreBadge = memo(function ScoreBadge({ score }: { score: number }) {
   return <span className="text-xs tabular-nums" style={{ color }}>{Math.round(score)}</span>
 })
 
-const GRID_COLS = '2.25rem minmax(0,1fr) 5.25rem 5.25rem 4.75rem 3rem'
+const GRID_COLS = 'grid-cols-[1.5rem_minmax(0,1fr)_3rem] sm:grid-cols-[2.25rem_minmax(0,1fr)_5.25rem_5.25rem_4.75rem_3rem]'
 
-const ProblemRow = memo(function ProblemRow({ p, i }: { p: ProblemListItem; i: number }) {
+const ProblemRow = memo(function ProblemRow({ p, i, interview }: { p: ProblemListItem; i: number; interview: boolean }) {
   return (
     <Link
-      href={`/problems/${p.slug}`}
-      className={`grid px-4 py-2 items-center transition-colors group cursor-pointer border-b border-[var(--border)] border-l-2 last:border-b-0 hover:bg-[var(--surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--blue)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface)] ${p.solved ? 'bg-[var(--green-dim)]' : ''}`}
-      style={{ gridTemplateColumns: GRID_COLS, borderLeftColor: DIFF_COLOR[p.difficulty] ?? 'var(--border)' }}
+      href={`/${interview ? 'interview' : 'problems'}/${encodeURIComponent(p.slug)}`}
+      prefetch={interview ? false : undefined}
+      className={`grid ${GRID_COLS} px-3 py-2 sm:px-4 items-center transition-colors group cursor-pointer border-b border-[var(--border)] border-l-2 last:border-b-0 hover:bg-[var(--surface-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--blue)] ${p.solved ? 'bg-[var(--green-dim)]' : ''}`}
+      style={{ borderLeftColor: DIFF_COLOR[p.difficulty] ?? 'var(--border)' }}
     >
       <div className="text-xs text-[var(--text-3)] tabular-nums">
         {String(i + 1).padStart(2, '0')}
@@ -72,14 +75,14 @@ const ProblemRow = memo(function ProblemRow({ p, i }: { p: ProblemListItem; i: n
           <span className="text-sm text-[var(--text)] group-hover:text-[var(--black)] transition-colors truncate min-w-0">
             {p.title}
           </span>
-          {p.tier_required === 'pro' && (
+          {p.tier_required !== 'free' && (
             <span className="flex-shrink-0 text-[9px] px-1 py-px border tag-pro">PRO</span>
           )}
           {p.solved === true && (
-            <span className="flex-shrink-0 text-[var(--green)] text-[10px]" aria-label="Solved">✓</span>
+            <span className="flex-shrink-0 text-[var(--green)] text-[10px]" aria-label={interview ? 'Solved in practice' : 'Solved'}>✓</span>
           )}
           {p.company_tags?.length > 0 && (
-            <span className="flex items-center gap-1 flex-shrink-0 ml-1">
+            <span className="hidden lg:flex items-center gap-1 flex-shrink-0 ml-1">
               {p.company_tags.slice(0, 3).map(t => <CompanyChip key={t} name={t} />)}
               {p.company_tags.length > 3 && (
                 <span
@@ -92,19 +95,57 @@ const ProblemRow = memo(function ProblemRow({ p, i }: { p: ProblemListItem; i: n
             </span>
           )}
         </div>
+        <p className="mt-0.5 truncate pl-4 text-[10px] text-[var(--text-3)] sm:hidden">
+          {TYPE_LABEL[p.problem_type] ?? p.problem_type} · {CATEGORY[p.category] ?? p.category}
+          {p.company_tags?.length > 0 && ` · ${p.company_tags.join(', ')}`}
+        </p>
+        {p.company_tags?.length > 0 && (
+          <p className="mt-0.5 hidden truncate pl-4 text-[10px] text-[var(--text-3)] sm:block lg:hidden">
+            {p.company_tags.join(', ')}
+          </p>
+        )}
       </div>
 
-      <div className="text-[11px] text-[var(--text-2)]">{TYPE_LABEL[p.problem_type] ?? p.problem_type}</div>
-      <div className="text-[11px] text-[var(--text-2)]">{CATEGORY[p.category] ?? p.category}</div>
-      <div className="text-xs text-[var(--text-3)] tabular-nums">
+      <div className="hidden sm:block text-[11px] text-[var(--text-2)]">{TYPE_LABEL[p.problem_type] ?? p.problem_type}</div>
+      <div className="hidden sm:block text-[11px] text-[var(--text-2)]">{CATEGORY[p.category] ?? p.category}</div>
+      <div className="hidden sm:block text-xs text-[var(--text-3)] tabular-nums">
         {p.attempt_count > 0 ? p.attempt_count.toLocaleString() : '—'}
       </div>
       <div className="text-right">
-        <ScoreBadge score={p.avg_score} />
+        {interview
+          ? <span className="text-xs tabular-nums text-[var(--text-2)]">{p.best_score ?? '—'}</span>
+          : <ScoreBadge score={p.avg_score} />}
       </div>
     </Link>
   )
 })
+
+export function ProblemTable({ problems, interview = false, offset = 0 }: Props & { interview?: boolean; offset?: number }) {
+  return (
+    <>
+      <div className="border border-[var(--border)] rounded-lg bg-[var(--surface-1)] overflow-hidden" style={{ boxShadow: 'var(--shadow)' }}>
+        <div className={`grid ${GRID_COLS} px-3 py-2.5 sm:px-4 text-[10px] uppercase tracking-widest text-[var(--text-3)] bg-[var(--surface-2)] border-b border-[var(--border)] font-medium`}>
+          <div>#</div>
+          <div>{interview ? 'Question' : 'Problem'}</div>
+          <div className="hidden sm:block">Type</div>
+          <div className="hidden sm:block">Topic</div>
+          <div className="hidden sm:block">Attempts</div>
+          <div className="text-right">{interview ? 'Best' : 'Avg'}</div>
+        </div>
+        {problems.map((p, i) => <ProblemRow key={p.id} p={p} i={offset + i} interview={interview} />)}
+      </div>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-[var(--text-3)]">
+        {(['easy', 'medium', 'hard'] as const).map(d => (
+          <span key={d} className="flex items-center gap-1.5">
+            <span className="w-1.5 h-1.5 rounded-full inline-block" style={{ background: DIFF_COLOR[d] }} />
+            {d}
+          </span>
+        ))}
+        <span>{interview ? 'Attempts and best score are from problem practice.' : 'Avg = community average score (0–100)'}</span>
+      </div>
+    </>
+  )
+}
 
 export default function ProblemList({ problems }: Props) {
   const stats = useMemo(() => {
@@ -222,39 +263,7 @@ export default function ProblemList({ problems }: Props) {
         </div>
       )}
 
-      {/* Table — rounded shell, sticky header within its own scroll, dark/light
-          adaptive via tokens. overflow-hidden clips the inner header bg so it
-          respects the rounded corners. */}
-      <div
-        className="border border-[var(--border)] rounded-lg bg-[var(--surface-1)] overflow-hidden"
-        style={{ boxShadow: 'var(--shadow)' }}
-      >
-        <div
-          className="grid px-4 py-2.5 text-[10px] uppercase tracking-widest text-[var(--text-3)] bg-[var(--surface-2)] border-b border-[var(--border)] font-medium"
-          style={{ gridTemplateColumns: GRID_COLS }}
-        >
-          <div>#</div>
-          <div>problem</div>
-          <div>type</div>
-          <div>topic</div>
-          <div>attempts</div>
-          <div className="text-right">avg</div>
-        </div>
-
-        {problems.map((p, i) => <ProblemRow key={p.id} p={p} i={i} />)}
-      </div>
-
-      {/* Legend */}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[9px] text-[var(--text-3)]">
-        {(['easy', 'medium', 'hard'] as const).map(d => (
-          <span key={d} className="flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full inline-block" style={{ background: DIFF_COLOR[d] }} />
-            {d}
-          </span>
-        ))}
-        <span className="text-[var(--border-2)]">·</span>
-        <span>avg = community average score (0–100)</span>
-      </div>
+      <ProblemTable problems={problems} />
     </div>
   )
 }

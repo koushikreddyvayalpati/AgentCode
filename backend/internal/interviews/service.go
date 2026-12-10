@@ -6,7 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/agentcode/backend/pkg/claude"
@@ -18,137 +19,90 @@ import (
 // is already in flight for the same session. Prevents duplicate Claude API
 // calls from network retries / double-click double-submits / parallel tabs.
 var ErrSessionBusy = errors.New("interview session is processing another turn")
+var ErrSessionExpired = errors.New("interview time is up")
+var ErrTurnMismatch = errors.New("message ID was already used for another turn")
+
+type InterviewQuotaExceeded struct{ Limit int }
+
+func (e *InterviewQuotaExceeded) Error() string {
+	return fmt.Sprintf("You've used all %d interviews for this month. Your allowance resets on the first of next month (UTC).", e.Limit)
+}
 
 type Service struct {
 	repo      *Repository
 	claudeSvc *claude.Client
-	quota     *quota.Limiter // per-tier interview count limits
-	mailer    mail.Mailer    // verdict-ready email; nil-safe via guard
+	mailer    mail.Mailer // verdict-ready email; nil-safe via guard
 
-	// Problem context is immutable for the lifetime of an interview session
-	// — it's pure problems-table data (title, description, type, rubric).
-	// At ~10–20 turns per session this cache eliminates the same number of
-	// DB roundtrips per session. Cleared lazily on session end.
-	pcCache sync.Map // map[problemID string] *ProblemContext
-
-	// Per-session in-flight set. Block concurrent /respond calls on the
-	// same session to prevent double-Claude-charge + transcript race.
-	// For single-instance deploys this is sufficient. For multi-instance,
-	// switch to a Redis SET NX lock keyed by session_id with short TTL.
-	inFlight sync.Map // map[sessionID string] struct{}
+	frontendURL string
 }
 
-func NewService(repo *Repository, claudeSvc *claude.Client, q *quota.Limiter) *Service {
-	return &Service{repo: repo, claudeSvc: claudeSvc, quota: q}
+func NewService(repo *Repository, claudeSvc *claude.Client) *Service {
+	return &Service{repo: repo, claudeSvc: claudeSvc}
 }
 
 // WithMailer attaches the transactional mailer. Optional — when unset,
 // verdict-ready emails are silently skipped (no error path).
-func (s *Service) WithMailer(m mail.Mailer) *Service { s.mailer = m; return s }
+func (s *Service) WithMailer(m mail.Mailer, frontendURL string) *Service {
+	s.mailer = m
+	s.frontendURL = strings.TrimRight(frontendURL, "/")
+	return s
+}
 
-// problemContext returns a cached *ProblemContext for the problem ID,
-// fetching once per process lifetime per problem.
-func (s *Service) problemContext(ctx context.Context, problemID string) (*ProblemContext, error) {
-	if cached, ok := s.pcCache.Load(problemID); ok {
-		return cached.(*ProblemContext), nil
-	}
+func (s *Service) Start(ctx context.Context, userID, problemID, mode string) (*Session, bool, error) {
+	const timeLimitSecs = 2700
+
 	pc, err := s.repo.GetProblemContext(ctx, problemID)
 	if err != nil {
-		return nil, err
+		return nil, false, fmt.Errorf("get problem context: %w", err)
 	}
-	s.pcCache.Store(problemID, pc)
-	return pc, nil
-}
-
-func (s *Service) Start(ctx context.Context, userID, problemID, mode, tier string) (*Session, error) {
-	const timeLimitSecs = 2700 // 45 min
-
-	// Tier-aware interview cap. Free tier has 0 interviews/month so this
-	// gate also enforces "interviews are Pro-only" without a separate check.
-	// Pro gets 20/month — a marketable number that's well above typical use.
-	if s.quota != nil {
-		if err := s.quota.CheckInterview(ctx, userID, tier); err != nil {
-			return nil, ErrInterviewQuotaExceeded
+	transcript, err := json.Marshal([]TranscriptEntry{{Role: "interviewer", Content: buildOpening(pc), Ts: time.Now()}})
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal interview opening: %w", err)
+	}
+	return s.repo.CreateOrResume(ctx, userID, problemID, mode, timeLimitSecs, transcript, func(tier string) (int, error) {
+		if !pc.Active {
+			return 0, ErrBadProblem
 		}
-	}
-
-	sess, err := s.repo.Create(ctx, userID, problemID, mode, timeLimitSecs)
-	if err != nil {
-		return nil, fmt.Errorf("create interview session: %w", err)
-	}
-
-	// Record the interview AFTER successful session creation. If Create errors
-	// (e.g. DB constraint), we don't burn the user's quota for nothing.
-	if s.quota != nil {
-		s.quota.RecordInterview(ctx, userID)
-	}
-
-	pc, err := s.problemContext(ctx, problemID)
-	if err != nil {
-		return nil, fmt.Errorf("get problem context: %w", err)
-	}
-
-	// Opening message varies by problem type so the arc feels intentional,
-	// not copy-pasted. Debug problems start with diagnosis framing; design
-	// problems start with requirements; build/optimize with architecture.
-	opening := buildOpening(pc)
-
-	entry := TranscriptEntry{
-		Role:    "interviewer",
-		Content: opening,
-		Ts:      time.Now(),
-	}
-	if err := s.repo.AppendTranscript(ctx, sess.ID, entry); err != nil {
-		return nil, fmt.Errorf("append opening: %w", err)
-	}
-
-	sess.Transcript, _ = json.Marshal([]TranscriptEntry{entry})
-	return sess, nil
+		if pc.TierRequired != "free" && tier != "pro" && tier != "team" {
+			return 0, ErrProblemRequiresPro
+		}
+		return quota.CountsFor(tier).InterviewsPerMonth, nil
+	})
 }
 
-// buildOpening returns a problem-type-specific opening line so every
-// session feels purposeful rather than templated.
-// buildOpening returns the interviewer's first message — written to be
-// spoken aloud. The structure mirrors how a real interviewer opens:
-// quick personal intro, name the problem, gesture at the setup on screen,
-// invite clarifying questions on constraints. Keep it under ~80 spoken
-// words so the candidate isn't sitting through a monologue before they
-// can talk.
+// buildOpening gives the candidate a short invitation to clarify the brief.
 func buildOpening(pc *ProblemContext) string {
-	// One-line problem framing per type so the intro doesn't sound generic.
-	var frame string
+	var focus string
 	switch pc.ProblemType {
 	case "debug":
-		frame = "It's a debugging problem — we'll work through what's broken and how you'd fix it"
+		focus = "how you'd diagnose and fix the issue"
 	case "build":
-		frame = "It's a build problem — you'll walk me through how you'd architect a solution from scratch"
+		focus = "what you'd build and how you'd test it"
 	case "optimize":
-		frame = "It's an optimization problem — we'll look at making something faster or cheaper without breaking it"
+		focus = "what you'd measure and where you'd make changes"
 	default:
-		frame = "It's a design problem — we'll work through how you'd architect a system to meet the requirements"
+		focus = "your design and the trade-offs you'd make"
 	}
-
-	return fmt.Sprintf(
-		"Hey, I'm running your interview today. We've got about 45 minutes together.\n\n"+
-			"Today's problem is **%s**. %s.\n\n"+
-			"You'll see the full scenario, the problem statement, and the constraints on the left panel — take a moment to read through them. "+
-			"When you're ready, walk me through any clarifying questions you have on the constraints, then we'll dive in.",
-		pc.Title, frame,
-	)
+	return fmt.Sprintf("Take a moment to read the brief. What would you like to clarify before we talk through %s?", focus)
 }
 
-// PhaseChange surfaces server-side phase transitions to the SSE handler.
-type PhaseChange = claude.PhaseTransition
+// The upstream deadline is shorter than the database lease. The lease also
+// recovers automatically if a pod exits before it can clear its claim.
+const interviewOperationTimeout = 2 * time.Minute
+const interviewLeaseSeconds = 135
 
-func (s *Service) Respond(ctx context.Context, sessionID, userID, userMessage, phase string, elapsedSecs int, isNudge bool, onChunk func(string), onPhaseChange func(PhaseChange)) error {
-	// In-flight lock — only one /respond per session at a time. LoadOrStore
-	// returns true if the value already existed (lock already held by a
-	// concurrent request). The deferred Delete releases on return regardless
-	// of success/error path.
-	if _, busy := s.inFlight.LoadOrStore(sessionID, struct{}{}); busy {
-		return ErrSessionBusy
+func (s *Service) releaseOperation(ctx context.Context, sessionID, operationID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if err := s.repo.ReleaseOperation(cleanupCtx, sessionID, operationID); err != nil {
+		slog.Warn("interview lease release failed", "session_id", sessionID, "err", err)
 	}
-	defer s.inFlight.Delete(sessionID)
+}
+
+func (s *Service) Respond(ctx context.Context, sessionID, userID, userMessage, turnID string, isNudge bool, onChunk func(string)) error {
+	// Finish a bounded, authenticated POST even when its stream disconnects.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interviewOperationTimeout)
+	defer cancel()
 
 	sess, err := s.repo.GetByID(ctx, sessionID, userID)
 	if err != nil {
@@ -157,78 +111,64 @@ func (s *Service) Respond(ctx context.Context, sessionID, userID, userMessage, p
 	if sess.Completed {
 		return ErrCompleted
 	}
-
-	// Daily Claude token budget. Reading the user's tier requires an extra
-	// query — skip when the cap isn't configured.
-	if tier, terr := s.repo.GetUserTier(ctx, userID); terr == nil {
-		if err := s.claudeSvc.CheckUserCap(ctx, userID, tier); err != nil {
-			return err // ErrTokenCapExceeded surfaced to handler
-		}
+	operationID, err := s.repo.ClaimOperation(ctx, sessionID, userID, interviewLeaseSeconds)
+	if err != nil {
+		return err
 	}
+	defer s.releaseOperation(ctx, sessionID, operationID)
 
-	// Append user message — carry the nudge flag through so the verdict
-	// generator can later see which turns were assisted.
-	userEntry := TranscriptEntry{
-		Role:    "user",
-		Content: userMessage,
-		Ts:      time.Now(),
-		IsNudge: isNudge,
+	sess, err = s.repo.GetByID(ctx, sessionID, userID)
+	if err != nil {
+		return err
 	}
-	if err := s.repo.AppendTranscript(ctx, sessionID, userEntry); err != nil {
-		return fmt.Errorf("append user message: %w", err)
-	}
-
-	// Build history for Claude
 	var transcript []TranscriptEntry
 	if err := json.Unmarshal(sess.Transcript, &transcript); err != nil {
 		return fmt.Errorf("parse transcript: %w", err)
 	}
-	transcript = append(transcript, userEntry)
-
-	history := transcriptToHistory(transcript)
-
-	pc, err := s.problemContext(ctx, sess.ProblemID)
+	for _, entry := range transcript {
+		if turnID != "" && entry.TurnID == turnID && entry.Role == "user" {
+			if entry.Content != userMessage || entry.IsNudge != isNudge {
+				return ErrTurnMismatch
+			}
+			return nil
+		}
+	}
+	elapsedSecs := int(time.Since(sess.StartedAt).Seconds())
+	if elapsedSecs >= sess.TimeLimitSecs {
+		return ErrSessionExpired
+	}
+	tier, err := s.repo.GetUserTier(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if err := s.claudeSvc.CheckUserCap(ctx, userID, tier); err != nil {
+		return err
+	}
+	pc, err := s.repo.GetProblemContext(ctx, sess.ProblemID)
 	if err != nil {
 		return fmt.Errorf("get problem context: %w", err)
 	}
 
-	var responseText string
-	// Wrap onPhaseChange so we persist the new phase to the DB before
-	// forwarding to the HTTP/SSE callback. This way a browser refresh or
-	// duplicate tab loads the up-to-date phase from the session row.
-	persistPhaseChange := func(pt PhaseChange) {
-		if err := s.repo.UpdatePhase(ctx, sessionID, pt.To); err != nil {
-			// Non-fatal: phase still updates in-memory + SSE for this turn.
-			// Worst case: a refresh resets to time-based phase.
-			slog.Warn("persist phase advance failed", "session_id", sessionID, "to", pt.To, "err", err)
-		}
-		if onPhaseChange != nil {
-			onPhaseChange(pt)
-		}
-	}
+	candidate := TranscriptEntry{Role: "user", Content: userMessage, Ts: time.Now(), IsNudge: isNudge, TurnID: turnID}
+	history := transcriptToHistory(append(transcript, candidate))
+	phase := sess.CurrentPhase
+	var reply strings.Builder
 	tokensUsed, streamErr := s.claudeSvc.StreamInterviewResponse(
-		ctx, pc, history, phase, elapsedSecs, isNudge,
-		func(chunk string) { responseText += chunk; onChunk(chunk) },
-		persistPhaseChange,
+		ctx, pc, history, phase, max(0, elapsedSecs), isNudge,
+		func(chunk string) { reply.WriteString(chunk); onChunk(chunk) },
+		func(transition claude.PhaseTransition) { phase = transition.To },
 	)
-	// Record tokens regardless of stream error — partial consumption still
-	// counts against the daily budget so half-failed turns can't be used to
-	// bypass the cap by aborting late.
-	s.claudeSvc.RecordUserTokens(ctx, userID, tokensUsed)
+	accountingCtx, cancelAccounting := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	s.claudeSvc.RecordUserTokens(accountingCtx, userID, tokensUsed)
+	cancelAccounting()
 	if streamErr != nil {
 		return fmt.Errorf("stream interview response: %w", streamErr)
 	}
-
-	interviewerEntry := TranscriptEntry{
-		Role:    "interviewer",
-		Content: responseText,
-		Ts:      time.Now(),
+	if strings.TrimSpace(reply.String()) == "" {
+		return errors.New("empty interview response")
 	}
-	if err := s.repo.AppendTranscript(ctx, sessionID, interviewerEntry); err != nil {
-		return fmt.Errorf("append interviewer response: %w", err)
-	}
-
-	return nil
+	interviewer := TranscriptEntry{Role: "interviewer", Content: reply.String(), Ts: time.Now(), TurnID: turnID}
+	return s.repo.CommitTurn(ctx, sessionID, operationID, []TranscriptEntry{candidate, interviewer}, phase)
 }
 
 func (s *Service) End(ctx context.Context, sessionID, userID string) (*Session, error) {
@@ -239,6 +179,19 @@ func (s *Service) End(ctx context.Context, sessionID, userID string) (*Session, 
 	if sess.Completed {
 		return sess, nil
 	}
+
+	operationID, err := s.repo.ClaimOperation(ctx, sessionID, userID, interviewLeaseSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer s.releaseOperation(ctx, sessionID, operationID)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interviewOperationTimeout)
+	defer cancel()
+	sess, err = s.repo.GetByID(ctx, sessionID, userID)
+	if err != nil {
+		return nil, err
+	}
+	timeUsed := min(sess.TimeLimitSecs, max(0, int(time.Since(sess.StartedAt).Seconds())))
 
 	var transcript []TranscriptEntry
 	if err := json.Unmarshal(sess.Transcript, &transcript); err != nil {
@@ -257,7 +210,7 @@ func (s *Service) End(ctx context.Context, sessionID, userID string) (*Session, 
 
 	history := transcriptToHistory(transcript)
 
-	pc, err := s.problemContext(ctx, sess.ProblemID)
+	pc, err := s.repo.GetProblemContext(ctx, sess.ProblemID)
 	if err != nil {
 		return nil, fmt.Errorf("get problem context: %w", err)
 	}
@@ -267,10 +220,12 @@ func (s *Service) End(ctx context.Context, sessionID, userID string) (*Session, 
 		return nil, fmt.Errorf("generate verdict: %w", err)
 	}
 
-	dimJSON, _ := json.Marshal(verdict.DimensionScores)
-	timeUsed := int(time.Since(sess.StartedAt).Seconds())
+	s.claudeSvc.RecordUserTokens(ctx, userID, verdict.TokensUsed)
 
-	if err := s.repo.Finalize(ctx, sessionID, verdict.Score, verdict.Verdict, verdict.Reason, dimJSON, timeUsed); err != nil {
+	dimJSON, _ := json.Marshal(verdict.DimensionScores)
+	feedbackJSON, _ := json.Marshal(verdict.Feedback)
+
+	if err := s.repo.Finalize(ctx, sessionID, operationID, verdict.Score, verdict.Verdict, verdict.Reason, dimJSON, feedbackJSON, timeUsed); err != nil {
 		return nil, fmt.Errorf("finalize session: %w", err)
 	}
 
@@ -280,16 +235,24 @@ func (s *Service) End(ctx context.Context, sessionID, userID string) (*Session, 
 	// in the mailer; auth/billing flows never hang on email delivery.
 	if s.mailer != nil {
 		if recipient, name, err := s.repo.GetUserContact(ctx, userID); err == nil && recipient != "" {
-			go func(email, displayName string, score int, sid string) {
+			verdictURL := s.frontendURL + "/interview/" + url.PathEscape(sess.ProblemSlug) + "?session=" + url.QueryEscape(sess.ID)
+			go func(email, displayName string, score int, verdictURL string) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				verdictURL := fmt.Sprintf("https://agentcode.io/interview/%s", sid)
 				_ = s.mailer.SendVerdictReady(ctx, email, displayName, verdictURL, score)
-			}(recipient, name, verdict.Score, sessionID)
+			}(recipient, name, verdict.Score, verdictURL)
 		}
 	}
 
 	return s.repo.GetByID(ctx, sessionID, userID)
+}
+
+func (s *Service) ResumeSummary(ctx context.Context, userID string) (*ResumeSummary, error) {
+	return s.repo.ResumeSummary(ctx, userID)
+}
+
+func (s *Service) GetLatest(ctx context.Context, userID, slug string) (*Session, error) {
+	return s.repo.GetLatest(ctx, userID, slug)
 }
 
 func (s *Service) GetSession(ctx context.Context, sessionID, userID string) (*Session, error) {
@@ -303,22 +266,23 @@ func (s *Service) GetSession(ctx context.Context, sessionID, userID string) (*Se
 // which is what the user actually wants.
 type TranscriptExport struct {
 	// Internal only — used for filename generation, never serialized.
-	SessionID          string             `json:"-"`
-	ProblemTitle       string             `json:"problem_title"`
-	ProblemDescription string             `json:"problem_description"`
-	InterviewerName    string             `json:"interviewer_name"`
-	CandidateUsername  string             `json:"candidate_username"`
-	StartedAt          time.Time          `json:"started_at"`
-	Duration           string             `json:"duration,omitempty"`
-	Transcript         []TranscriptEntry  `json:"transcript"`
-	Verdict            *VerdictExport     `json:"verdict,omitempty"`
+	SessionID          string            `json:"-"`
+	ProblemTitle       string            `json:"problem_title"`
+	ProblemDescription string            `json:"problem_description"`
+	InterviewerName    string            `json:"interviewer_name"`
+	CandidateUsername  string            `json:"candidate_username"`
+	StartedAt          time.Time         `json:"started_at"`
+	Duration           string            `json:"duration,omitempty"`
+	Transcript         []TranscriptEntry `json:"transcript"`
+	Verdict            *VerdictExport    `json:"verdict,omitempty"`
 }
 
 type VerdictExport struct {
-	Score           int            `json:"score"`
-	Decision        string         `json:"decision"` // strong_hire | hire | borderline | no_hire
-	Reason          string         `json:"reason"`
-	DimensionScores map[string]int `json:"dimension_scores"`
+	Score           int             `json:"score"`
+	Decision        string          `json:"decision"` // strong_hire | hire | borderline | no_hire
+	Reason          string          `json:"reason"`
+	DimensionScores map[string]int  `json:"dimension_scores"`
+	Feedback        json.RawMessage `json:"feedback,omitempty"`
 }
 
 // ExportTranscript assembles a downloadable transcript for a finished or
@@ -331,7 +295,7 @@ func (s *Service) ExportTranscript(ctx context.Context, sessionID, userID string
 		return nil, err
 	}
 
-	pc, err := s.problemContext(ctx, sess.ProblemID)
+	pc, err := s.repo.GetProblemContext(ctx, sess.ProblemID)
 	if err != nil {
 		return nil, fmt.Errorf("get problem context for export: %w", err)
 	}
@@ -377,6 +341,7 @@ func (s *Service) ExportTranscript(ctx context.Context, sessionID, userID string
 			Decision:        *sess.Verdict,
 			Reason:          reason,
 			DimensionScores: dims,
+			Feedback:        sess.Feedback,
 		}
 	}
 

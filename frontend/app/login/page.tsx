@@ -15,14 +15,26 @@ export default function LoginPage() {
   // callback url when ?error=... is appended on a failed sign-in.
   void setError
 
+  function callbackUrl() {
+    const target = new URL(window.location.href).searchParams.get('callbackUrl')
+    if (!target) return '/problems'
+    try {
+      const url = new URL(target, window.location.origin)
+      if (url.origin === window.location.origin && url.pathname.startsWith('/interview/')) {
+        return url.pathname + url.search
+      }
+    } catch { /* use the default starting page */ }
+    return '/problems'
+  }
+
   async function handleGitHub() {
     setPending('github')
-    await signIn('github', { callbackUrl: '/problems' })
+    await signIn('github', { callbackUrl: callbackUrl() })
   }
 
   async function handleGoogle() {
     setPending('google')
-    await signIn('google', { callbackUrl: '/problems' })
+    await signIn('google', { callbackUrl: callbackUrl() })
   }
 
   return (

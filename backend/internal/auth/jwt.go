@@ -130,8 +130,19 @@ func parseKeyPair(privateKeyPEM, publicKeyPEM string) (*keyPair, error) {
 	}, nil
 }
 
+// accessTokenTTL is the lifetime of an RS256 access token.
+//
+// Set to 50 min so a full 45-min mock interview fits inside a single token
+// lifetime with buffer — a shorter TTL was expiring mid-session and surfacing
+// as "invalid or expired token" during long interviews (the refresh-before-turn
+// logic covers active turns, but idle stretches of reading/thinking > TTL still
+// expired). 50 min stays short enough that a leaked access token isn't valid
+// for hours; hard revocation remains immediate via the opaque refresh token
+// (DEL session:{hash} in Redis) rather than relying on this TTL.
+const accessTokenTTL = 50 * time.Minute
+
 func (m *JWTManager) Sign(userID, username, tier string) (string, error) {
-	return m.SignWithTTL(userID, username, tier, 15*time.Minute)
+	return m.SignWithTTL(userID, username, tier, accessTokenTTL)
 }
 
 func (m *JWTManager) SignWithTTL(userID, username, tier string, ttl time.Duration) (string, error) {

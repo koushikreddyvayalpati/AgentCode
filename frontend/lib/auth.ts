@@ -49,15 +49,24 @@ async function exchangeGoogleToken(googleToken: string): Promise<BackendAuthResp
 
 // Called server-side: use the stored refresh token to get a new backend JWT.
 // We pass the refresh_token via Cookie header since the backend reads r.Cookie().
-async function refreshBackendToken(refreshToken: string): Promise<BackendAuthResponse> {
+async function refreshBackendToken(refreshToken: string) {
   const res = await fetch(`${API_URL}/api/v1/auth/refresh`, {
     method: 'POST',
-    headers: { Cookie: `refresh_token=${refreshToken}` },
+    cache: 'no-store',
+    headers: {
+      Cookie: `refresh_token=${refreshToken}`,
+      Origin: new URL(process.env.NEXTAUTH_URL ?? 'http://localhost:3000').origin,
+    },
   })
   if (!res.ok) {
     throw new Error(`Backend token refresh failed: ${res.status}`)
   }
-  return res.json()
+  const rotated = res.headers.getSetCookie()
+    .map(cookie => /^refresh_token=([^;]+)/.exec(cookie)?.[1])
+    .find(Boolean)
+  if (!rotated) throw new Error('Backend did not rotate the refresh cookie')
+  const body = await res.json() as { access_token: string; tier?: string; username?: string }
+  return { ...body, refreshToken: rotated }
 }
 
 // Parse the exp claim from a JWT without a library (server-side only).
@@ -68,8 +77,9 @@ function parseJWTExpiry(token: string): number {
     )
     return (payload.exp as number) * 1000 // convert to milliseconds
   } catch {
-    // Default to 15 minutes from now if parse fails
-    return Date.now() + 15 * 60 * 1000
+    // Parse-failure fallback: assume the backend's 50-min access-token TTL so
+    // we don't prematurely treat a valid token as near-expiry and over-refresh.
+    return Date.now() + 50 * 60 * 1000
   }
 }
 
@@ -152,9 +162,9 @@ export const authOptions: NextAuthOptions = {
           const refreshed = await refreshBackendToken(refreshToken)
           token.backendAccessToken  = refreshed.access_token
           token.backendTokenExpiry  = parseJWTExpiry(refreshed.access_token)
-          if (refreshed.refresh_token) {
-            token.backendRefreshToken = refreshed.refresh_token
-          }
+          token.backendRefreshToken = refreshed.refreshToken
+          token.tier = refreshed.tier ?? token.tier
+          token.username = refreshed.username ?? token.username
           token.error = undefined
         } catch (err) {
           console.error('[auth] Backend token refresh failed:', err)

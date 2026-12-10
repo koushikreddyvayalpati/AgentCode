@@ -16,7 +16,7 @@ import { useCallback, useEffect, useRef, useState, useTransition } from 'react'
  *
  * 300 ms debounce avoids one router.push per keystroke.
  */
-export default function ProblemSearchInput() {
+export default function ProblemSearchInput({ interview = false }: { interview?: boolean }) {
   const router       = useRouter()
   const pathname     = usePathname()
   const searchParams = useSearchParams()
@@ -30,11 +30,13 @@ export default function ProblemSearchInput() {
   useEffect(() => { setValue(activeSearch) }, [activeSearch])
 
   const push = useCallback((next: string) => {
-    const p = new URLSearchParams(searchParams.toString())
+    const p = new URLSearchParams(window.location.search)
+    if (interview) p.delete('page')
+    next = next.trim()
     if (next) p.set('search', next); else p.delete('search')
     const href = `${pathname}${p.size ? '?' + p.toString() : ''}`
-    startTransition(() => router.push(href))
-  }, [pathname, router, searchParams])
+    startTransition(() => router.push(href, interview ? { scroll: false } : undefined))
+  }, [pathname, router, interview])
 
   const onChange = (next: string) => {
     setValue(next)
@@ -54,13 +56,14 @@ export default function ProblemSearchInput() {
       >
         <path fillRule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.817-4.817A6 6 0 012 8z" clipRule="evenodd" />
       </svg>
-      <label htmlFor="problem-search" className="sr-only">Search problems</label>
+      <label htmlFor="problem-search" className="sr-only">{interview ? 'Search interview questions' : 'Search problems'}</label>
       <input
         id="problem-search"
         type="search"
+        maxLength={interview ? 80 : undefined}
         value={value}
         onChange={e => onChange(e.target.value)}
-        placeholder="Search problems by title, topic, or company…"
+        placeholder={interview ? 'Search interview question titles…' : 'Search problems by title, topic, or company…'}
         className="w-full text-sm pl-9 pr-3 py-2 bg-[var(--surface-1)] border border-[var(--border)] rounded-md text-[var(--text)] placeholder:text-[var(--text-3)] focus:outline-none focus:border-[var(--brand)] focus:bg-[var(--surface)] focus:ring-2 focus:ring-[var(--brand-soft)] transition-colors"
       />
       {isPending && (

@@ -20,7 +20,7 @@ import { authOptions } from '@/lib/auth'
 const features = [
   { n: '01', label: 'Production-grade problems',  desc: 'Infinite loops. Context bleed. Prompt injection. Tool permission failures. The bugs you’ll actually be asked to fix in an Anthropic, OpenAI, or DeepMind loop.' },
   { n: '02', label: 'Expert rubric scoring',      desc: 'Every submission graded by Claude against a four-axis rubric: root cause, fix, safeguard, production detection. Same scale, every problem.' },
-  { n: '03', label: 'Live interview simulator',   desc: 'Pro: Claude plays the interviewer. Asks follow-ups. Pushes you on edge cases. Hands down a hire / no-hire verdict at 45 minutes.' },
+  { n: '03', label: 'Live interview simulator',   desc: 'Get two free mock interviews each month. Claude asks follow-ups, probes edge cases, and gives a hire / no-hire verdict.' },
   { n: '04', label: 'Real code sandbox',          desc: 'Run your agent in-browser (Pyodide) on free tier or in a Firecracker microVM (E2B) on Pro. Build it, don’t describe it.' },
 ]
 
@@ -124,7 +124,7 @@ export default async function LandingPage() {
               <ul className="space-y-2.5 mb-7" aria-label="Why AgentCode">
                 {[
                   { k: 'AI-graded in 8 seconds', v: 'Same Claude model the top labs use, scoring you against a 5-criterion rubric — not a thumbs-up.' },
-                  { k: 'Real interview simulation', v: 'Pro mode runs a 45-min mock with follow-up questions and a hire / no-hire verdict at the end.' },
+                  { k: 'Real interview simulation', v: 'Practice with 45-minute mocks, follow-up questions, and a hire / no-hire verdict. Two interviews are free each month.' },
                   { k: 'Built around production work', v: '60+ problems modelled on actual interviews at Anthropic, OpenAI, Google, and Cohere.' },
                 ].map(b => (
                   <li key={b.k} className="flex items-start gap-2.5 text-sm">

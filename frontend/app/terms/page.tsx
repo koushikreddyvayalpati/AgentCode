@@ -49,7 +49,7 @@ export default function TermsPage() {
 
         <h2 className="text-xl font-semibold mt-8 mb-3">4. Usage limits</h2>
         <p>
-          Each tier has documented limits (e.g. Pro: 20 mock interviews/month). Limits are enforced
+          Free accounts include two mock interviews per month. Pro accounts include 20. Limits are enforced
           server-side. If you genuinely need more, email <a href="mailto:billing@agentcode.io" className="text-[var(--brand)]">billing@agentcode.io</a> —
           we&apos;ll work with you. Limits exist to protect us from abuse and runaway AI costs, not to
           frustrate legitimate users.
