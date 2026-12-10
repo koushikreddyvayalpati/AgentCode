@@ -96,9 +96,9 @@ func Load() *Config {
 		Env:  getEnv("ENV", "development"),
 
 		DatabaseURL:   mustGetEnv("DATABASE_URL"),
-		DBMaxConns:    int32(getEnvInt("DB_MAX_CONNS", 25)),
-		DBMinConns:    int32(getEnvInt("DB_MIN_CONNS", 5)),
-		DBMaxIdleSecs: int32(getEnvInt("DB_MAX_CONN_IDLE_SECS", 300)),
+		DBMaxConns:    getEnvInt32("DB_MAX_CONNS", 25),
+		DBMinConns:    getEnvInt32("DB_MIN_CONNS", 5),
+		DBMaxIdleSecs: getEnvInt32("DB_MAX_CONN_IDLE_SECS", 300),
 
 		RedisURL: mustGetEnv("REDIS_URL"),
 
@@ -180,4 +180,12 @@ func getEnvInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func getEnvInt32(key string, fallback int32) int32 {
+	n, err := strconv.ParseInt(os.Getenv(key), 10, 32)
+	if err != nil {
+		return fallback
+	}
+	return int32(n)
 }

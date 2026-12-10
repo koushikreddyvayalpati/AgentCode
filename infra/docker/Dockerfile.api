@@ -4,7 +4,7 @@
 # Two-stage build: golang:alpine compiles, scratch runs the final ~15 MB binary.
 # Statically linked (CGO_ENABLED=0) + stripped symbols (-w -s) keeps the image
 # small enough that pull time is dominated by network setup, not bytes.
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 WORKDIR /app
 
 # Dependency-only copy first → layer caches on go.sum changes, not source edits.

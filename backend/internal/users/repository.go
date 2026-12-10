@@ -264,7 +264,7 @@ func (r *Repository) ListSubmissions(ctx context.Context, userID, statusFilter s
 	}
 	defer rows.Close()
 
-	subs := make([]SubmissionSummary, 0, limit)
+	subs := []SubmissionSummary{}
 	for rows.Next() {
 		var s SubmissionSummary
 		var submittedAt time.Time
